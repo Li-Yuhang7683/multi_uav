@@ -1,0 +1,17 @@
+{
+    "ground_ip": "127.0.0.1",
+    "source_system_id": 245,
+    "source_component_id": 190,
+    "heartbeat_rate_hz": 1,
+    "vehicles": [
+        {
+            "name": "sim_1",
+            "enabled": true,
+            "sys_id": 1,
+            "comp_id": 1,
+            "ip": "127.0.0.1",
+            "remote_port": 14580,
+            "local_port": 14540
+        }
+    ]
+}

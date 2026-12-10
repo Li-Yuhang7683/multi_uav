@@ -1,0 +1,14 @@
+{
+    "world_frame": "WORLD_FLU",
+    "transforms": {
+        "sim_1": {
+            "calibrated": true,
+            "local_x_yaw_deg": 0.0,
+            "translation_m": [
+                0.0,
+                0.0,
+                0.0
+            ]
+        }
+    }
+}

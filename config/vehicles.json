@@ -1,0 +1,26 @@
+{
+    "ground_ip": "192.168.31.23",
+    "source_system_id": 245,
+    "source_component_id": 190,
+    "heartbeat_rate_hz": 10,
+    "vehicles": [
+        {
+            "name": "body_4",
+            "enabled": true,
+            "sys_id": 4,
+            "comp_id": 1,
+            "ip": "192.168.31.216",
+            "remote_port": 14550,
+            "local_port": 14551
+        },
+        {
+            "name": "body_5",
+            "enabled": true,
+            "sys_id": 5,
+            "comp_id": 1,
+            "ip": "192.168.31.207",
+            "remote_port": 14550,
+            "local_port": 14552
+        }
+    ]
+}

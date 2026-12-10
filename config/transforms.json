@@ -1,0 +1,23 @@
+{
+    "world_frame": "WORLD_FLU",
+    "transforms": {
+        "body_4": {
+            "calibrated": true,
+            "local_x_yaw_deg": 0.0,
+            "translation_m": [
+                0.0,
+                0.0,
+                0.0
+            ]
+        },
+        "body_5": {
+            "calibrated": true,
+            "local_x_yaw_deg": 0.0,
+            "translation_m": [
+                0.0,
+                0.0,
+                0.0
+            ]
+        }
+    }
+}
