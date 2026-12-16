@@ -40,3 +40,20 @@ D. 需要时增加轻量操作界面，不扩大功能范围。
 ## 版本基准
 
 旧分支 feature/v1-phase4-geometry 保留在 aea3a0d0c933132d42a5723a5f9fc404ffe7809e；CI 49732591986 success，Phase 4.5B 本地验证未收到。不再要求继续该几何开发路线。新分支仅记录需求，本提交未修改任何生产飞控代码或参数，未进行 SITL 或实机试验。
+
+## Step 1 — approved scope and reuse review (2026-12-16)
+
+User accepted the simplified roadmap. Keep stationary leader as the initial scenario and manual stage confirmation, preserving existing safety and takeover mechanisms. The user-specified +2 m remains an unvalidated task input; no real flight settings or trajectories are generated in this step.
+
+Reviewed actual source at 562bb8766713b9f82a807caf3cf84b807892c07b:
+- controller/waypoint_session.py: build_route hard-codes old room coordinates and initial center check; run_waypoint_session automatically advances legs and requires Position at entry and observed mode exit. Reuse candidate navigator interfaces, not fixed route or unconditional leg advancement.
+- controller/yaw_waypoint_navigator.py: existing fixed WORLD yaw alignment before position navigation, with original state/reset checks; not yet a verified leader-relative heading adapter.
+- controller/navigation_session.py: checks initial authorization, airborne state and Position mode; exits on observed Offboard loss. Caller owns connection cleanup; do not reuse as an unreviewed live wrapper.
+- state/coordinate_transform.py: explicit calibrated local/world transform math; does not prove common frame validity. Phase 3 outdoor real-source integration still incomplete.
+- formation/mission_roles.py: proposed immutable role metadata only; not runtime identity proof.
+- formation/separation_monitor.py: current constraint uses actual/predicted horizontal separation, not just 3D distance; height difference does not exempt it. Keep unchanged. No bypass or reduction proposed.
+- formation/mission_console.py: existing console is tied to legacy formation lifecycle; reuse concepts after interface review rather than assume drop-in compatibility.
+
+Added formation/relative_sequence.py, an immutable offline rehearsal record with five stage labels, separate confirmation and completion annotations, terminal stop/fault and rejection of wrong or duplicate stage events. It has no target coordinates, telemetry, MAVLink, aircraft mode changes, control authority or live adapters. The annotations are not measured arrival evidence. State records are freely constructible for tests; not a security or safety interlock. Five synthetic tests in the existing whitelist. CI/local acceptance pending. Next step: review input and coordinate contracts and mocked adapter behavior; no real-flight activation without separate validation.
+
+The earlier Phase 4 branch remains unchanged; geometry tests are retained as baseline regressions, but no new geometry work is required. Scope document commit CI 49734972832 succeeded.
