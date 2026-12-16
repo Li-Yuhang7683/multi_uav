@@ -15,6 +15,10 @@ class RevisionConflict(RuntimeError):
     pass
 
 
+class ConfigurationInUse(RuntimeError):
+    """A cooperating offline session holds the configuration lease."""
+
+
 @dataclass(frozen=True)
 class Revision:
     revision: int
@@ -36,11 +40,12 @@ class ConfigurationStore:
 
     Caller must supply a dedicated file in an existing trusted local directory.
     Never operates on the existing legacy configuration files.
-    No authentication or active mission interlock; those belong to the service layer.
+    Cooperative offline session leases only. No authentication or actual flight interlock.
     """
     def __init__(self, path):
         self.path = Path(path)
         self.lock_path = self.path.with_name(self.path.name + ".lock")
+        self.session_lock_path = self.path.with_name(self.path.name + ".session.lock")
 
     @contextmanager
     def _lock(self):
@@ -51,6 +56,32 @@ class ConfigurationStore:
                 yield
             finally:
                 fcntl.flock(handle, fcntl.LOCK_UN)
+
+    @contextmanager
+    def _session_lock(self, *, exclusive):
+        # Shared writer lease permits the existing writer lock to serialize saves.
+        # Exclusive offline session lease blocks writers and other sessions.
+        fd = os.open(self.session_lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        with os.fdopen(fd, "r+b") as handle:
+            mode = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
+            try:
+                fcntl.flock(handle, mode | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                raise ConfigurationInUse("Configuration session busy") from exc
+            try:
+                yield
+            finally:
+                fcntl.flock(handle, fcntl.LOCK_UN)
+
+    @contextmanager
+    def pin_revision(self, *, expected_revision):
+        """Pin an existing revision for a cooperating offline session."""
+        with self._session_lock(exclusive=True):
+            history = self._read()
+            self._check_expected(history, expected_revision)
+            if not history:
+                raise ValueError("No saved configuration to pin")
+            yield self._revision(history[-1])
 
     def _read(self):
         try:
@@ -135,13 +166,13 @@ class ConfigurationStore:
         return self._revision(item)
 
     def save(self, config, *, expected_revision, actor, reason):
-        with self._lock():
+        with self._session_lock(exclusive=False), self._lock():
             history = self._read()
             self._check_expected(history, expected_revision)
             return self._append(history, config, actor, reason)
 
     def rollback(self, target_revision, *, expected_revision, actor, reason):
-        with self._lock():
+        with self._session_lock(exclusive=False), self._lock():
             history = self._read()
             self._check_expected(history, expected_revision)
             if type(target_revision) is not int or not 1 <= target_revision < len(history):
