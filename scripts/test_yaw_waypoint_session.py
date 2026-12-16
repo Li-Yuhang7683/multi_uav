@@ -4,6 +4,7 @@ import io
 import math
 
 from contextlib import redirect_stdout
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -484,13 +485,15 @@ def test_yaw_freshness_boundary():
     now = 10_000_000_000
     state = make_state(now, START, ZERO, 0.0, 0.0)
     for age in (101, 2999, 3000):
-        state.attitude.euler_timestamp = DataTimestamp(
-            receive_time_ns=now - age * 1_000_000
+        state.attitude = replace(
+            state.attitude,
+            euler_timestamp=DataTimestamp(receive_time_ns=now - age * 1_000_000),
         )
         assert read_yaw_feedback(state, transform, now_ns=now).age_ms == age
     for age in (3001, -1):
-        state.attitude.euler_timestamp = DataTimestamp(
-            receive_time_ns=now - age * 1_000_000
+        state.attitude = replace(
+            state.attitude,
+            euler_timestamp=DataTimestamp(receive_time_ns=now - age * 1_000_000),
         )
         try:
             read_yaw_feedback(state, transform, now_ns=now)
