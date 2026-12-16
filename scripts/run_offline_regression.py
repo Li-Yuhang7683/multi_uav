@@ -23,6 +23,7 @@ CASES = (
     "tests/test_geometry_display.py",
     "tests/test_geometry_configuration.py",
     "tests/test_relative_sequence.py",
+    "tests/test_relative_task.py",
     "scripts/test_point_navigator.py",
     "scripts/test_waypoint_session.py",
     "scripts/test_yaw_waypoint_session.py",
