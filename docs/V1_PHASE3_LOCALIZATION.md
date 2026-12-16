@@ -45,3 +45,34 @@ Added separate recorded-stream diagnostic context (identity, frame, source, sess
 This is single-threaded offline diagnostics, not a live interlock. Source/session/clock/digest labels and flags are supplied by the caller, not authenticated or automatically collected from PX4. The observation type itself does not carry session/digest/clock provenance; the evidence context is an independent declaration and cannot prove association with a sample. Actual evidence acquisition, clock/source provenance, estimator and RTK quality, attitude and origin mapping, managed reference snapshot, runtime fault enforcement and hardware acceptance remain outstanding. No flight code, settings, network or dependencies changed.
 
 Eight synthetic tests exercise exact age boundaries, clock mismatch/future samples, duplicate/backward timestamps, latch behavior, identity/reference/reset mismatch, missing data, flags and invalid metadata. CI/local acceptance pending.
+
+## Phase 3.4 closure and Phase 3.5 consolidated review (2026-12-16)
+
+User WSL transcript at `57755afea9acf591d4b032aee08937dfb675959e`: exact SHA, clean initial worktree, pip check, eight diagnostics tests and 14/14 allowlisted offline entries passed, marker `[PASS] PHASE 3.4 LOCAL VERIFICATION`. Cloud [run 49727673902](https://github.com/Li-Yuhang7683/multi_uav/actions/runs/49727673902), job 153185994947, independently succeeded at the same code SHA. Logs confirm 65 unittest cases across ten unittest entry points, including 31 new localization cases (7 + 8 + 8 + 8), plus four script regression entries. These are not hardware or system-level flight validation.
+
+Reviewed the six new localization production modules and the changed-file inventory relative to Phase 2 closure `9c52a36166702e9e23ca991b2244d00fa4d0edef`. This targeted review is not a full repository audit. Phase 3 changes only localization package, tests, offline runner and documentation; legacy state, communication, flight configuration and control paths unchanged.
+
+| Acceptance item | Result |
+| --- | --- |
+| Named mission frames, height metadata and one identity/multiple site declarations | Offline PASS |
+| Strict catalog interchange and identity/reference validation | Offline PASS |
+| WGS84/ECEF/ENU synthetic mathematics and reference-kind separation | Offline PASS |
+| External reference byte fingerprints | Offline PASS |
+| Read-only indoor/outdoor recorded observation adapters | Offline PASS |
+| Explicit age/flag/reset/context checks and latched diagnostic faults | Offline PASS |
+| Actual PX4 source/session/origin evidence and full position/velocity/attitude/quality state | OPEN |
+| Outdoor ellipsoid-height availability and orthometric/geoid reconciliation | OPEN |
+| Runtime task snapshot, fault enforcement and integrated environment selection | OPEN |
+| SITL, RTK field accuracy, MoCap real-data verification | NOT RUN |
+
+### Review findings and integration gates
+
+- Companion catalog is separate from the vehicle configuration journal. The old FormationBinding still requires the legacy per-profile environment. The new catalog only allows declaration selection; a unified runtime binding and atomic reference snapshot are not implemented.
+- Reference digest covers caller-supplied bytes and declared catalog, not authenticated evidence or atomic external file acquisition. The indoor adapter cannot establish actual site provenance from the existing world state; two sites could use the same axes and calibration reference. Observation records lack a directly bound session/clock/reference digest. Independently supplied evidence labels cannot prove that association.
+- Outdoor adapter only accepts explicit ellipsoidal coordinates. PX4 message source/units/height-datum availability and EKF origin must be verified, not inferred from raw RTK or Home. No geoid conversion, outdoor velocity/attitude, RTK quality or actual local-NED mapping exists. The tangent-plane math has no approved operational distance or physical bounds; finite values alone do not imply plausible coordinates.
+- Diagnostic evidence is caller-supplied; no actual estimator validity/attitude, RTK quality or reset semantics are established. Duplicate/backward checks refer to the last nonfaulted observation, not a complete per-message history. Evidence timestamps are checked for age but not independently tracked for monotonic progression. Caller must supply coherent ordered records on a single clock. No-anomaly is explicitly unverified, not a safety authorization. Latch does not enforce flight behavior.
+- Existing historical freshness thresholds remain unchanged and unapproved for final flight acceptance. All new tests are synthetic offline; no actual MAVLink decoding or SITL/real-device test was performed.
+
+Decision: freeze the Phase 3 offline localization foundation at the tested code SHA above. Continue independent Phase 4 offline geometry and visualization data definitions; actual runtime localization integration remains an open Phase 5 gate, with subsequent SITL/hardware acceptance. Phase 4 must preserve the distinction between physical occupancy, protection volumes, virtual interaction zones and site-fixed geofences. Existing separation checks must not be relaxed or replaced by visualization. No merge to main or flight authorization from this closure.
+
+This closure modifies documentation only. No additional production behavior, live test or configuration change.
