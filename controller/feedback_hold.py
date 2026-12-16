@@ -113,61 +113,60 @@ def poll_with_feedback_hold(
     monitor,
     *,
     transmission_enabled,
+    max_hold_age_ms=MAX_HOLD_AGE_MS,
 ):
+    """Poll state; replay only within an explicit absolute feedback-age limit.
 
-    state, feedback, now_ns = poll_once()
-
-    check = monitor.check_state(state, now_ns)
-
-    if check.ready:
-        return state, feedback, now_ns
-
-    # Do not tolerate unrelated safety faults.
-    if not set(check.reasons).issubset(STALE_REASONS):
-        raise RuntimeError(
-            "Unsafe state: " + "|".join(check.reasons)
-        )
-
-    # Only allow hold inside an already active Offboard session.
-    if not (
-        transmission_enabled
-        and navigator.streamer.running
-        and not navigator.streamer.failed
-        and navigator.last_sent_setpoint is not None
-        and navigator.fsm.phase in (
-            OffboardPhase.HOLD,
-            OffboardPhase.NAVIGATING,
-        )
-        and feedback.offboard is True
-    ):
-        raise RuntimeError(
-            "Unsafe state: " + "|".join(check.reasons)
-        )
-
-    timestamps = (
-        state.local.timestamp.receive_time_ns,
-        state.world.timestamp.receive_time_ns,
-    )
-
-    if any(
-        ts is None or ts > now_ns
-        for ts in timestamps
-    ):
-        raise RuntimeError("INVALID_HOLD_TIMESTAMP")
-
-    # Deadline is measured from the last valid position feedback,
-    # not from the moment we detect the timeout.
-    deadline_ns = (
-        min(timestamps)
-        + round(MAX_HOLD_AGE_MS * 1e6)
-    )
-
-    print("[WARN] STALE_HOLD entered")
-
+    The default monitor and default hold limit are both 3000 ms, so
+    default stale feedback has no replay window. A shorter monitor
+    timeout can exercise the hold path in offline tests. This is not a
+    flight-approved timing policy. Never increase the historical cap.
+    """
     try:
+        if not (
+            math.isfinite(max_hold_age_ms)
+            and 0 < max_hold_age_ms <= MAX_HOLD_AGE_MS
+        ):
+            raise ValueError("Invalid feedback hold age limit")
+
+        state, feedback, now_ns = poll_once()
+        check = monitor.check_state(state, now_ns)
+
+        if check.ready:
+            return state, feedback, now_ns
+
+        if not set(check.reasons).issubset(STALE_REASONS):
+            raise RuntimeError(
+                "Unsafe state: " + "|".join(check.reasons)
+            )
+
+        if not (
+            transmission_enabled
+            and navigator.streamer.running
+            and not navigator.streamer.failed
+            and navigator.last_sent_setpoint is not None
+            and navigator.fsm.phase in (
+                OffboardPhase.HOLD,
+                OffboardPhase.NAVIGATING,
+            )
+            and feedback.offboard is True
+        ):
+            raise RuntimeError(
+                "Unsafe state: " + "|".join(check.reasons)
+            )
+
+        timestamps = (
+            state.local.timestamp.receive_time_ns,
+            state.world.timestamp.receive_time_ns,
+        )
+        if any(ts is None or ts > now_ns for ts in timestamps):
+            raise RuntimeError("INVALID_HOLD_TIMESTAMP")
+
+        # Absolute deadline from the OLDEST initial position sample.
+        # Subsequent partial updates must never extend this deadline.
+        deadline_ns = min(timestamps) + round(max_hold_age_ms * 1e6)
 
         while True:
-
             if not (
                 feedback.heartbeat_fresh
                 and feedback.landed_state_fresh
@@ -176,8 +175,8 @@ def poll_with_feedback_hold(
             ):
                 raise RuntimeError("HOLD_FLIGHT_STATE_INVALID")
 
-            # Manual takeover takes priority over replay.
             if feedback.offboard is False:
+                navigator.streamer.stop()
                 return state, feedback, now_ns
 
             if feedback.offboard is not True:
@@ -185,6 +184,9 @@ def poll_with_feedback_hold(
 
             if now_ns >= deadline_ns:
                 raise RuntimeError("FEEDBACK_HOLD_TIMEOUT")
+
+            if not navigator.streamer.running or navigator.streamer.failed:
+                raise RuntimeError("HOLD_STREAMER_UNAVAILABLE")
 
             if (
                 state.reset.odometry_reset_counter
@@ -202,49 +204,23 @@ def poll_with_feedback_hold(
                     "Unsafe state: " + "|".join(check.reasons)
                 )
 
-            # Heading must remain valid.
-            # A brief feedback gap may also affect ATTITUDE.
+            # Do not relax the normal yaw freshness requirement.
             read_yaw_feedback(
                 state,
                 navigator.transform,
                 now_ns=now_ns,
-                timeout_ms=MAX_HOLD_AGE_MS,
             )
 
             if check.ready:
-
-                try:
-                    read_yaw_feedback(
-                        state,
-                        navigator.transform,
-                        now_ns=now_ns,
-                        timeout_ms=3000.0,
-                    )
-
-                except RuntimeError as exc:
-
-                    if str(exc) != "YAW_STALE":
-                        raise
-
-                else:
-
-                    resume_trajectory(
-                        navigator,
-                        state,
-                        now_ns,
-                    )
-
-                    print("[PASS] Feedback recovered")
-                    print("[PASS] Reference trajectory replanned")
-
-                    return state, feedback, now_ns
+                resume_trajectory(navigator, state, now_ns)
+                print("[PASS] Feedback recovered")
+                print("[PASS] Reference trajectory replanned")
+                return state, feedback, now_ns
 
             # Same scheduler; no additional sending thread.
             navigator._replay_last_setpoint(now_ns)
-
             state, feedback, now_ns = poll_once()
 
     except Exception:
-
         navigator.streamer.stop()
         raise

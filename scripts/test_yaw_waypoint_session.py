@@ -25,6 +25,7 @@ from state.coordinate_transform import CoordinateTransform
 from state.yaw_state import (
     yaw_error,
     world_to_local_yaw,
+    read_yaw_feedback,
 )
 
 from safety.target_guard import FlightBounds, TargetGuard
@@ -70,7 +71,7 @@ def make_state(
 
     yaw_ts = DataTimestamp(
         receive_time_ns=(
-            now_ns - 101_000_000
+            now_ns - 3_001_000_000
             if stale_yaw else now_ns
         )
     )
@@ -478,6 +479,29 @@ def run_case(start_deg, target_deg, fault=None):
         print(f"[PASS] {expected} abort")
         print("[PASS] No target sent after abort")
 
+
+def test_yaw_freshness_boundary():
+    now = 10_000_000_000
+    state = make_state(now, START, ZERO, 0.0, 0.0)
+    for age in (101, 2999, 3000):
+        state.attitude.euler_timestamp = DataTimestamp(
+            receive_time_ns=now - age * 1_000_000
+        )
+        assert read_yaw_feedback(state, transform, now_ns=now).age_ms == age
+    for age in (3001, -1):
+        state.attitude.euler_timestamp = DataTimestamp(
+            receive_time_ns=now - age * 1_000_000
+        )
+        try:
+            read_yaw_feedback(state, transform, now_ns=now)
+        except RuntimeError as exc:
+            assert str(exc) == "YAW_STALE"
+        else:
+            raise AssertionError("Invalid yaw timestamp accepted")
+    print("[PASS] Actual default yaw freshness boundary")
+
+
+test_yaw_freshness_boundary()
 
 print("========== NORMAL XYZ + YAW TEST ==========")
 run_case(0, 90)

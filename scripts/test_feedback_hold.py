@@ -18,7 +18,7 @@ from state.vehicle_state import (
 
 from state.coordinate_transform import CoordinateTransform
 from safety.target_guard import FlightBounds, TargetGuard
-from safety.safety_monitor import SafetyMonitor
+from safety.safety_monitor import SafetyConfig, SafetyMonitor
 
 from controller.offboard_state_machine import OffboardPhase
 from controller.yaw_waypoint_navigator import YawWaypointNavigator
@@ -45,7 +45,8 @@ guard = TargetGuard(
     )
 )
 
-monitor = SafetyMonitor()
+# Synthetic policy only: NOT a production timing recommendation.
+monitor = SafetyMonitor(SafetyConfig(position_timeout_ms=100.0))
 
 
 def make_state(
@@ -149,6 +150,8 @@ def prepare_navigation():
         sender=sender,
         target_yaw_rad=0.0,
     )
+
+    nav.monitor = monitor
 
     result = nav.start(
         make_state(now, START),
@@ -300,6 +303,7 @@ def run_case(case):
             nav,
             monitor,
             transmission_enabled=True,
+            max_hold_age_ms=300.0,
         )
 
     except RuntimeError as exc:
@@ -372,6 +376,7 @@ def run_case(case):
         assert result[1].offboard is False
         assert last_offset == 200
         assert len(replayed) == 1
+        assert not nav.streamer.running
 
         print("[PASS] Manual takeover has priority")
         print("[PASS] No replay after observed mode exit")
@@ -408,6 +413,55 @@ def run_case(case):
 
     nav.streamer.stop()
 
+
+def run_policy_boundary_cases():
+    # Preserve the actual production default: stale -> abort with zero replay.
+    nav, packets, base = prepare_navigation()
+    position = transform.local_to_world_position(nav.last_sent_setpoint[0])
+    count = len(packets)
+    default_monitor = SafetyMonitor()
+    for age in (2999, 3000):
+        now = base + age * 1_000_000
+        state = make_state(now, position, position_ns=base)
+        assert default_monitor.check_state(state, now).ready
+
+    now = base + 3_001_000_000
+    state = make_state(now, position, position_ns=base)
+    assert not default_monitor.check_state(state, now).ready
+    try:
+        poll_with_feedback_hold(
+            lambda: (state, feedback(), now), nav, default_monitor,
+            transmission_enabled=True,
+        )
+    except RuntimeError as exc:
+        assert str(exc) == "FEEDBACK_HOLD_TIMEOUT", str(exc)
+    else:
+        raise AssertionError("Expired default window accepted")
+    assert len(packets) == count
+    assert not nav.streamer.running
+    print("[PASS] Default freshness boundary and zero replay on expiry")
+
+    # Reject invalid limits without attempting to poll or replay.
+    for limit in (0.0, float("nan"), float("inf"), 3001.0):
+        nav, packets, base = prepare_navigation()
+        count = len(packets)
+        def unexpected_poll():
+            raise AssertionError("Invalid limit reached poll")
+        try:
+            poll_with_feedback_hold(
+                unexpected_poll, nav, monitor,
+                transmission_enabled=True, max_hold_age_ms=limit,
+            )
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("Invalid hold limit accepted")
+        assert len(packets) == count
+        assert not nav.streamer.running
+    print("[PASS] Invalid hold limits fail closed")
+
+
+run_policy_boundary_cases()
 
 for case in (
     "RECOVERY",
