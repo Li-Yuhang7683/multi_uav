@@ -1,3 +1,5 @@
+> Scope revision (2026-12-16): on the simple-relative-navigation branch, [V1_SIMPLE_RELATIVE_NAVIGATION.md](V1_SIMPLE_RELATIVE_NAVIGATION.md) supersedes the broad platform/geometry roadmap. The following document remains historical context; it is not the current implementation target.
+
 # Multi-UAV V1.0 需求基准与开发交接
 
 - 更新日期：2026-12-16
