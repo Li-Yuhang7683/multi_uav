@@ -79,3 +79,9 @@ The cloud offline gate is green for this tested code SHA. Production timing defa
 ### Remaining Phase 1 gate
 
 Confirm the user's existing WSL repository is clean, fetch this development branch, check Python/dependencies, and execute the explicit offline runner in the user's existing environment. No ROS 2, ESP32 changes, SITL or real vehicle network required. Do not merge or enter Phase 2 on the basis of cloud results alone if local environment verification is outstanding. No whole-repository line-by-line audit, SITL or hardware acceptance claimed.
+
+### Phase 1 closure (2026-12-16)
+
+User supplied local WSL terminal output at `fa4ada1965ab8bca37000c72c01a56a598b7b6c2`: clean initial worktree check and exact SHA check passed, Python 3.10.12, pip check reported no broken requirements, all five explicit offline entries passed, and final marker `[PASS] PHASE 1 LOCAL OFFLINE VERIFICATION`. The latest documentation-only commit also passed [CI 49709385806](https://github.com/Li-Yuhang7683/multi_uav/actions/runs/49709385806). Local evidence is user-reported terminal output, not a remote login.
+
+Phase 1 offline gate: PASS. Next: Phase 2 vehicle profiles and role binding. Retain the historical freshness-policy risk and all pending SITL/hardware gates. No flight authorization implied.
