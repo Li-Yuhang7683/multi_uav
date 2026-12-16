@@ -20,6 +20,7 @@ CASES = (
     "tests/test_geometry_models.py",
     "tests/test_fence_models.py",
     "tests/test_fence_inspection.py",
+    "tests/test_geometry_display.py",
     "scripts/test_point_navigator.py",
     "scripts/test_waypoint_session.py",
     "scripts/test_yaw_waypoint_session.py",
