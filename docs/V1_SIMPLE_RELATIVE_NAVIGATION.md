@@ -95,3 +95,22 @@ This is not a runtime interlock: inspections are explicitly invoked, diagnostic/
 User WSL transcript at `de422f33d59664bd83e77bb99d63c75a114623a4`: exact SHA, pip check, eight rehearsal tests, 23/23 offline entries and marker `[PASS] SIMPLE NAVIGATION STEP 3.2`. [CI 49744512454](https://github.com/Li-Yuhang7683/multi_uav/actions/runs/49744512454) succeeded.
 
 Extends the existing offline XYZ+Yaw test, reusing its actual navigator, state fixture and memory-only sender. Connects synthetic relative preview and manual stage confirmation to controller results, with hold checks between stages and synthetic missing-leader review faults during waiting and navigation. All original target checks remain enabled. No production controller, separation threshold, real aircraft parameter or transport changes. The test-local orchestration is not an installed runtime adapter, real dual-aircraft separation check, dynamic leader tracker, actual arrival evidence or observed hardware takeover. Final rehearsal completion is not manual handover proof. Regression entry count remains 23; local/CI verification pending.
+
+## Step 3 closure — offline baseline review (2026-12-16)
+
+User WSL transcript at `25d2770950c622aa459358a794bf4bc903adf474`: exact SHA, pip check, all three relative rehearsal/controller scenarios (ALL_FIVE_STAGES, WAITING, MOVING), 23/23 offline entries and marker `[PASS] SIMPLE NAVIGATION STEP 3.3`. [CI 49745030852](https://github.com/Li-Yuhang7683/multi_uav/actions/runs/49745030852) succeeded.
+
+Reviewed the four relative modules and controller integration test at this exact baseline. Comparison against the previous geometry baseline aea3a0d0c933132d42a5723a5f9fc404ffe7809e contains twelve changed files: four offline relative modules, four corresponding test files, two documents, whitelist runner and existing XYZ+Yaw test. No existing production controller or safety module changes. The 23-entry whitelist includes 19 unittest files (124 test methods) and four script entries.
+
+Acceptance is limited to offline declaration, coordinate arithmetic, manual sequence rehearsal, synthetic reference fault events and ideal-feedback controller integration. No new geometry features are required.
+
+Remaining implementation/verification gates:
+- Static stage endpoints assume frozen leader and exact previous arrival; actual starting state and common frame/time/heading evidence are not established. Current preview rejects initial height above requested ascent endpoint; it does not implement a live alternate behavior.
+- OfflineRehearsal uses explicit inspection events and synthetic completion annotations. The diagnostic report alone does not bind to the supplied pose or establish heading freshness, physical identity or reference provenance. Caller-supplied review limits are not approved flight limits.
+- The complete sequence/controller orchestration exists only in a test function; no standalone relative mission runtime, actual dual-aircraft feedback, measured separation enforcement, command ownership, or verified hardware mode handover exists for the new flow. Ideal feedback does not establish tracking performance.
+- The retained navigator checks bounds and existing safeguards; existing separation policy is not replaced by the new reference review. Do not treat height difference or manual supervision as permission to bypass protection. No actual aircraft flight parameters have been selected.
+- Outdoor actual EKF origin, heading conversion and altitude datum verification remain open.
+
+Next stage is Step 4: first a bounded simulation-only operating entry point and acceptance of the operator interaction; then dual-instance SITL and read-only/no-prop ground feedback checks before separate hardware safety review. Keep the one-leader/one-follower five-stage scope. No broad platform, new geometry types or real-flight activation in this closure.
+
+This document-only closure changes no executable code. Code acceptance baseline remains the SHA above. Closure commit CI is separate; no new local code regression is required solely for this documentation update.
