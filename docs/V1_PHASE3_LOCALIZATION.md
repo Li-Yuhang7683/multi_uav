@@ -33,3 +33,15 @@ Read-only adapters share LocalizationObservation. Indoor adapter inspects a cohe
 Outdoor adapter accepts an explicitly geodetic recorded fused or synthetic position, rejects raw GNSS labels and mismatched reference/datum, and uses the Phase 3.2 inspection math to express it in the declared mission ENU. No live decoder, velocity inference, heading, RTK quality inference, PX4 local NED origin mapping or control API. Unknown/orthometric heights remain unsupported for conversion. Both adapters are for offline inspection; no navigation/flight path is connected. Timestamp/reset freshness and session validity policy are outstanding for Phase 3.4.
 
 Eight synthetic tests cover legacy world snapshot preservation, mismatched identity/axes/calibration, missing data, unknown flags, shared identity and common observation type, wrong geographic origin and datum, raw GNSS rejection, and disabled profiles. No real coordinates or hardware tests. CI/local acceptance pending.
+
+## Phase 3.3 closure (2026-12-16)
+
+User WSL transcript at `488a1455ed7d8e6d62f6e8fe7d71999ba0fd2725`: exact SHA and pip check, eight adapter tests and 13/13 offline entries passed, marker `[PASS] PHASE 3.3 LOCAL VERIFICATION`. [CI 49727150295](https://github.com/Li-Yuhang7683/multi_uav/actions/runs/49727150295) succeeded.
+
+## Phase 3.4 — offline localization diagnostics
+
+Added separate recorded-stream diagnostic context (identity, frame, source, session, clock label, reference digest and expected reset counter), separately timestamped recorded estimator/reset evidence, and explicit age limits. Missing/future/stale data, unknown or false position flags, duplicate/backward observation time, backward inspection time, identity/context change and reset mismatch produce latched diagnostic faults. No-anomaly result remains UNVERIFIED; never a readiness or execution permission. No automatic recovery or control interface. No existing timeout settings changed. Explicit limits in tests are synthetic nanosecond values only, not flight-approved thresholds. A new inspector is required for a separate recorded session.
+
+This is single-threaded offline diagnostics, not a live interlock. Source/session/clock/digest labels and flags are supplied by the caller, not authenticated or automatically collected from PX4. The observation type itself does not carry session/digest/clock provenance; the evidence context is an independent declaration and cannot prove association with a sample. Actual evidence acquisition, clock/source provenance, estimator and RTK quality, attitude and origin mapping, managed reference snapshot, runtime fault enforcement and hardware acceptance remain outstanding. No flight code, settings, network or dependencies changed.
+
+Eight synthetic tests exercise exact age boundaries, clock mismatch/future samples, duplicate/backward timestamps, latch behavior, identity/reference/reset mismatch, missing data, flags and invalid metadata. CI/local acceptance pending.
