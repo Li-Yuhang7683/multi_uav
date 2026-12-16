@@ -10,6 +10,7 @@ CASES = (
     "tests/test_mission_console.py",
     "tests/test_vehicle_profiles.py",
     "tests/test_vehicle_configuration.py",
+    "tests/test_mission_roles.py",
     "scripts/test_point_navigator.py",
     "scripts/test_waypoint_session.py",
     "scripts/test_yaw_waypoint_session.py",

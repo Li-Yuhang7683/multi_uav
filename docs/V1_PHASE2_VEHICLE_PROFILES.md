@@ -27,3 +27,13 @@ New tests use synthetic configurations and temporary directories, including roun
 ### Phase 2.2 CI evidence (2026-12-16)
 
 [Run 49710417833](https://github.com/Li-Yuhang7683/multi_uav/actions/runs/49710417833), code commit `c896cc4aa5775312873ddacd63ccedc5da497054`, job 153129361587: success. All nine configuration/journal unit tests passed; all prior regression entries passed. Final runner summary: `Offline regression: 7/7 passed`. This includes cooperating concurrent writers, stale revision conflicts, malformed imports/history and injected pre-replace failure. Local WSL acceptance is pending. No real vehicle connection, SITL or runtime activation was performed.
+
+## Phase 2.2 local closure (2026-12-16)
+
+User-provided WSL transcript at `91d6d4c1265eff700123a200c1b50edf47608f79`: fast-forward and exact SHA verification succeeded, Python 3.10.12, no broken requirements, 9/9 configuration tests and 7/7 allowlisted regression entries. Final marker: `[PASS] PHASE 2.2 LOCAL VERIFICATION`. Documentation commit CI [49710505279](https://github.com/Li-Yuhang7683/multi_uav/actions/runs/49710505279) passed as well.
+
+## Phase 2.3A — read-only mission role metadata
+
+The audit of mission entry points found fixed body_4/body_5 assumptions in scripts/run_formation_mission.py (including endpoint checking, sample and reference indexing, skew diagnostics and reporting). The existing mission reference and console interfaces already consume an ordered name pair. This increment adds a read-only snapshot of a proposed configuration revision, digest and selected immutable profiles; roles are explicit, never inferred from name order in the registry. The console status now labels the existing ordered pair. Offline console tests exercise a fresh proposed session with swapped and replaced arbitrary names, preserving the existing held-reference and stale-feedback checks. No change to target generation, flight commands, role switching in active missions, network endpoints or real entry-point binding logic.
+
+Remaining Phase 2.3: audit and isolate legacy entry-point assumptions and verify actual identity, environment, calibration and runtime lifecycle prerequisites before any future live integration. Snapshot comparison is configuration consistency only, not identity verification or an active-task interlock. CI/local acceptance pending.

@@ -13,6 +13,7 @@ from formation.mission_state_machine import (
 )
 
 from formation.mission_reference import motion_to_targets
+from formation.mission_roles import ordered_role_labels
 from scripts.run_formation_mission import parse_goal
 
 
@@ -239,6 +240,8 @@ class MissionConsole:
             print("Stop reason:", self.readiness.reason)
             print("Elapsed(s):", mission.elapsed_s)
             print("Planning pending:", self.pending is not None)
+            for role, name in ordered_role_labels(self.names):
+                print("Role:", role, name)
 
             for name, ref in self.targets(
                 mission.reference

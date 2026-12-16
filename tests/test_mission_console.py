@@ -5,6 +5,9 @@ import math
 import unittest
 
 from contextlib import redirect_stdout
+from vehicles.configuration import VehicleConfiguration
+from vehicles.profiles import VehicleRegistry, VehicleProfile, FormationBinding
+from formation.mission_roles import MissionRoleSnapshot
 from types import SimpleNamespace as NS
 from unittest.mock import patch
 
@@ -23,8 +26,11 @@ from formation.stopped_readiness import StoppedReadiness
 
 class TestMissionConsole(unittest.TestCase):
 
+    def mission_names(self):
+        return ("body_4", "body_5")
+
     def setUp(self):
-        self.names = ("body_4", "body_5")
+        self.names = self.mission_names()
         self.zero = Vector3(0.0, 0.0, 0.0)
 
         self.transforms = {
@@ -179,6 +185,8 @@ class TestMissionConsole(unittest.TestCase):
 
         self.assertFalse(handover)
         self.assertIn("Phase: STOPPED", output)
+        self.assertIn("Role: leader " + self.names[0], output)
+        self.assertIn("Role: follower " + self.names[1], output)
         self.assertIn("Actual stopped: False", output)
 
         handover, output = self.tick(10.05, "quit")
@@ -211,6 +219,25 @@ class TestMissionConsole(unittest.TestCase):
         self.assertFalse(self.readiness.ready)
         self.assertIn("POSITION_STALE", self.readiness.reason)
         self.assertIn("QUIT_DURING_ACTIVE_MOTION", output)
+
+
+class TestConfiguredMissionConsole(TestMissionConsole):
+    def mission_names(self):
+        registry = VehicleRegistry([
+            VehicleProfile("v-a", "candidate-a", 11, 1, "192.0.2.11",
+                           14550, 15011, True, "sitl"),
+            VehicleProfile("v-b", "candidate-b", 12, 1, "192.0.2.12",
+                           14550, 15012, True, "sitl"),
+            VehicleProfile("v-c", "candidate-c", 13, 1, "192.0.2.13",
+                           14550, 15013, True, "sitl"),
+        ], source_system_id=245)
+        initial = FormationBinding("v-a", "v-b", "sitl")
+        # Fresh proposed session, never rebind an existing mission.
+        selected = initial.swapped(registry).replaced(registry, follower_vehicle_id="v-c")
+        config = VehicleConfiguration("127.0.0.1", 190, 1, registry, selected)
+        snapshot = MissionRoleSnapshot.from_configuration(config, revision=2)
+        self.assertEqual(snapshot.names, ("candidate-b", "candidate-c"))
+        return snapshot.names
 
 
 if __name__ == "__main__":
