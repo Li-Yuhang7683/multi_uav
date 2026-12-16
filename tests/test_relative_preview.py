@@ -24,7 +24,7 @@ class RelativePreviewTests(unittest.TestCase):
         self.leader = IllustrativePose("id-1","site",Vector3(10,20,30),math.pi/2)
         self.follower = IllustrativePose("id-2","site",Vector3(12,24,29),0)
         self.task = RelativeTask("id-1","id-2","site",15,3,
-                                 HorizontalOffset(4,-2),1,HorizontalOffset(5,1))
+                                 HorizontalOffset(3,-1),1,HorizontalOffset(5,1))
 
     def assert_vector(self,actual,expected):
         for a,b in zip(actual.as_tuple(),expected.as_tuple()):
@@ -53,7 +53,7 @@ class RelativePreviewTests(unittest.TestCase):
     def test_nominal_stage_relationships(self):
         result = self.preview()
         self.assertEqual(tuple(s.stage for s in result),STAGES)
-        expected = ((12,24,29),(12,24,33),(12,24,33),(12,24,31),(9,25,31))
+        expected = ((12,24,29),(12,24,33),(11,23,33),(11,23,31),(9,25,31))
         for stage,xyz in zip(result,expected):
             self.assert_vector(stage.world_position_m,Vector3(*xyz))
             self.assertAlmostEqual(stage.world_yaw_rad,math.radians(105))
