@@ -30,16 +30,37 @@ Single test reproduction:
 python -I -B scripts/run_offline_regression.py --case scripts/test_feedback_hold.py
 ```
 
-## Known discrepancy (static evidence, execution pending)
+## Known discrepancy (reproduced in CI)
 
-SafetyConfig.position_timeout_ms = 3000.0; feedback_hold.MAX_HOLD_AGE_MS = 3000.0. DataTimestamp.is_fresh accepts ages through the configured threshold. The legacy feedback-hold script assumes stale detection at 150 ms and a deadline at 300 ms. Thus the initial sample at 150 ms is not stale under the current default; the script is expected to fail its replay assertion rather than exercise its intended recovery branch.
+SafetyConfig.position_timeout_ms = 3000.0; feedback_hold.MAX_HOLD_AGE_MS = 3000.0. DataTimestamp.is_fresh accepts ages through the configured threshold. The legacy feedback-hold script assumes stale detection at 150 ms and a deadline at 300 ms. Thus the initial sample at 150 ms is not stale under the current default; the script failed its replay assertion rather than exercising its intended recovery branch (see evidence below).
 
 There is also no positive interval between the default stale threshold and the absolute hold deadline measured from last feedback. The intended semantics require separate review; changing historical expectations alone is not evidence of correctness. Do not widen thresholds or claim flight readiness to make this test pass. The runner deliberately reports failures and exits nonzero.
 
 ## Acceptance status
 
 - Source baseline and test entry classification: recorded.
-- Actual baseline run and CI evidence: pending.
-- Feedback hold semantics and repair: pending.
+- Actual baseline run and CI evidence: executed; 3/5 entry points passed, 2/5 failed.
+- Feedback hold and stale-yaw semantics and repair: pending. Phase 1 is not complete.
 - SITL and hardware: not performed by this step.
 - No authorization for live operations is implied.
+
+## Recorded CI evidence (2026-12-16)
+
+- [Run 49708136211](https://github.com/Li-Yuhang7683/multi_uav/actions/runs/49708136211), commit `e5866570634f5280444d42792a06f455378136a9`: setup-python failed because ubuntu-latest resolved to Ubuntu 26.04 and did not provide Python 3.10.12; no test ran.
+- [Run 49708186878](https://github.com/Li-Yuhang7683/multi_uav/actions/runs/49708186878), commit `1e6003be4459d39c56b9196be59b0cf2250c5ad5`, job 153121906835: Ubuntu 22.04, Python 3.10.12; all three pinned dependencies installed, pip check passed. The offline runner finished with exit 1.
+
+| Entry point | Observed result |
+| --- | --- |
+| tests/test_mission_console.py | PASS (2 unittest cases) |
+| scripts/test_point_navigator.py | PASS |
+| scripts/test_waypoint_session.py | PASS |
+| scripts/test_yaw_waypoint_session.py | FAIL: STALE_YAW, line 370, assert len(packets) == cutoff_count |
+| scripts/test_feedback_hold.py | FAIL: RECOVERY, line 313, assert replayed |
+
+The yaw script creates an attitude timestamp aged 101 ms for STALE_YAW, while state/yaw_state.py defaults to 3000 ms. This is a second policy/test mismatch; the CI trace establishes the failed packet-count assertion, not a hardware hazard measurement. The first failing assertion terminates each script: later cases in those scripts have not been verified. No audit-hook rejection was observed in this run. The runner is not a general security sandbox.
+
+## Next single task
+
+Define and test consistent position/yaw freshness, bounded hold deadline, and explicit failure semantics, without treating historical timing values as flight-approved. First isolate the existing failures and add boundary tests; preserve current production behavior until the intended policy is explicit. Do not begin Phase 2 until Phase 1 has a defensible passing offline baseline. Current user's WSL working tree and environment have not been independently inspected in this session; the CI environment is separate.
+
+Repository metadata returned public visibility, contrary to the historical migration record's Private designation. No visibility setting changed. Review the repository's publication authorization separately; no new actual vehicle configuration or logs were committed in this step.
