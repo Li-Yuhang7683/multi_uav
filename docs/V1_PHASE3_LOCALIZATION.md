@@ -9,3 +9,15 @@ The companion catalog is versioned independently of the existing V1 vehicle jour
 Tests cover one identity with indoor/outdoor declarations, strict catalog round-trip and deterministic declaration hash, bad declarations, SITL separation, invalid observations, and existing NED/ENU transform round-trip. CI/local results pending.
 
 Remaining Phase 3 work: actual origin/height reference data model, offline geodetic and transform validation, external reference content versioning, common state and localization quality/reset/freshness semantics with independent offline fixtures. Actual PX4 message/adapter integration and flight acceptance remain later gated work. No new dependencies.
+
+## Phase 3.1 closure (2026-12-16)
+
+User local transcript at `07058121d3327e68bbe493453c27b44a173c87dc` confirms exact SHA, Python 3.10.12, pip check, seven localization tests and 11/11 offline entries, marker `[PASS] PHASE 3.1 LOCAL VERIFICATION`. [CI 49722914896](https://github.com/Li-Yuhang7683/multi_uav/actions/runs/49722914896) succeeded.
+
+## Phase 3.2 — offline geographic reference validation and content fingerprints
+
+Added explicit WGS84 geodetic point and geographic origin declarations. Mission, EKF and home references are distinguished; a mission tangent frame cannot silently use a home/EKF reference. Pure ECEF/ENU math is an offline geographic inspection utility, not a PX4 local origin adapter. Only explicitly ellipsoidal height is accepted for conversion. Orthometric/unknown height is rejected, no geoid model or AGL conversion supplied. Polar tangent frames rejected. ENU Z is a tangent-plane component, not an altitude or clearance guarantee. No real origin coordinates, trajectory or device connection.
+
+Reference manifest hashes supplied nonempty origin/calibration bytes plus the catalog digest. Missing/extra references reject. Byte-level fingerprint only, not authenticated provenance, atomic capture of external files, or calibration validity. Caller remains responsible for acquiring trusted bytes. No integration into existing mission snapshot, store or flight code.
+
+Eight synthetic offline tests cover WGS84 axis fixtures, ENU/ECEF round-trip, reference-kind separation, altitude/type failures and content fingerprint change detection. No dependencies added. CI/local acceptance pending. Remaining: indoor/outdoor observation adapters, source/session validity, actual EKF-origin evidence and runtime integration. No flight authorization.
