@@ -67,4 +67,15 @@ Repository metadata returned public visibility, contrary to the historical migra
 
 ## Phase 1.2 candidate
 
-Preserve the production 3000 ms position and yaw freshness defaults and the 3000 ms maximum absolute hold age. In the default policy stale feedback has no replay interval, so the helper fails closed. The historical 100/300 ms timings are now explicit synthetic test inputs, not a proposed flight configuration. The yaw fault injection uses 3001 ms to test the actual default, with separate 101/2999/3000/3001 ms and future-timestamp checks. The helper stops the streamer on exceptions and observed manual takeover. No vehicle configuration, formation algorithm or flight authorization changed. Validation of this candidate is pending CI; the recorded 3/5 baseline remains unchanged.
+Preserve the production 3000 ms position and yaw freshness defaults and the 3000 ms maximum absolute hold age. In the default policy stale feedback has no replay interval, so the helper fails closed. The historical 100/300 ms timings are now explicit synthetic test inputs, not a proposed flight configuration. The yaw fault injection uses 3001 ms to test the actual default, with separate 101/2999/3000/3001 ms and future-timestamp checks. The helper stops the streamer on exceptions and observed manual takeover. No vehicle configuration, formation algorithm or flight authorization changed. The initial candidate was superseded by the immutable-snapshot test fix. The original 3/5 baseline remains recorded above; see actual new CI evidence below.
+
+### Phase 1.2 validation evidence (2026-12-16)
+
+- [Run 49709234539](https://github.com/Li-Yuhang7683/multi_uav/actions/runs/49709234539), commit `dccf598ca2e2ff46209f2460036fbf1e069b1645`: 4/5 entry points passed. Feedback hold passed; the new yaw boundary test incorrectly assigned a frozen AttitudeState field (FrozenInstanceError).
+- [Run 49709275425](https://github.com/Li-Yuhang7683/multi_uav/actions/runs/49709275425), commit `ca35367e500d88f31b4ee739a51c00fa9048f345`, job 153125516547: success, 5/5 entry points passed. The corrected test uses dataclasses.replace. All five historical hold cases and new default/invalid-limit boundary checks passed. All six historical yaw mission cases and the new yaw freshness boundary passed. All three other offline entry points passed. No audit-hook rejection observed.
+
+The cloud offline gate is green for this tested code SHA. Production timing defaults are unchanged, and the synthetic hold window is not enabled in the real vehicle entry points. Stopping the software sender is not proof of PX4 failsafe/Position takeover. The 3000 ms normal freshness policy remains an engineering and flight acceptance risk, not a V1 flight-approved value.
+
+### Remaining Phase 1 gate
+
+Confirm the user's existing WSL repository is clean, fetch this development branch, check Python/dependencies, and execute the explicit offline runner in the user's existing environment. No ROS 2, ESP32 changes, SITL or real vehicle network required. Do not merge or enter Phase 2 on the basis of cloud results alone if local environment verification is outstanding. No whole-repository line-by-line audit, SITL or hardware acceptance claimed.
