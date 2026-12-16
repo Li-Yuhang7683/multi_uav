@@ -1,0 +1,76 @@
+"""Run only explicitly reviewed offline regressions, never broad discovery."""
+import argparse
+from pathlib import Path
+import runpy
+import subprocess
+import sys
+
+ROOT = Path(__file__).resolve().parents[1]
+CASES = (
+    "tests/test_mission_console.py",
+    "scripts/test_point_navigator.py",
+    "scripts/test_waypoint_session.py",
+    "scripts/test_yaw_waypoint_session.py",
+    "scripts/test_feedback_hold.py",
+)
+
+
+def run_case(path):
+    # Defense in depth for these trusted Python tests, not an OS sandbox.
+    # Fail even if a test catches the exception from a forbidden operation.
+    blocked = []
+
+    def audit(event, args):
+        if event.startswith("socket.") or event in {
+            "subprocess.Popen", "os.system", "os.posix_spawn",
+            "os.fork", "os.forkpty", "os.exec",
+        }:
+            blocked.append(event)
+            raise RuntimeError(f"Offline regression forbids {event}")
+
+    sys.addaudithook(audit)
+    sys.path.insert(0, str(ROOT))
+    sys.argv = [str(ROOT / path)]
+    try:
+        runpy.run_path(str(ROOT / path), run_name="__main__")
+    finally:
+        if blocked:
+            raise RuntimeError(f"Forbidden operations attempted: {blocked}")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--case", choices=CASES, help="Run one reviewed case")
+    args = parser.parse_args()
+    if args.case:
+        run_case(args.case)
+        return 0
+
+    failed = []
+    for path in CASES:
+        print(f"\n========== {path} ==========", flush=True)
+        try:
+            result = subprocess.run(
+                [sys.executable, "-I", "-B", str(Path(__file__).resolve()),
+                 "--case", path],
+                cwd=ROOT,
+                timeout=60,
+                check=False,
+            )
+            if result.returncode:
+                failed.append(path)
+                print(f"[FAIL] {path}: exit {result.returncode}", flush=True)
+            else:
+                print(f"[PASS] {path}", flush=True)
+        except subprocess.TimeoutExpired:
+            failed.append(path)
+            print(f"[FAIL] {path}: timeout", flush=True)
+
+    print(f"\nOffline regression: {len(CASES) - len(failed)}/{len(CASES)} passed")
+    for path in failed:
+        print(f"  FAILED: {path}")
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
