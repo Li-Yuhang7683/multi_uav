@@ -57,3 +57,33 @@ User-provided WSL output at `e481d14a5eaea7b6227d8f187352dea94353f3dc` confirms 
 Add a separate advisory session lock to the existing journal store. Writers acquire shared session locks before the existing exclusive writer lock; an offline session pins an existing revision under an exclusive session lock. A cooperating save, rollback or second session is rejected while pinned. Readers can still read the atomic journal. Context manager releases on normal exit or exception; missing/stale/unbound revisions are rejected. No flight code or live entry point changed. This is a local cooperative lock, not protection against arbitrary filesystem modification, non-cooperating old clients, physical identity mismatch or an actual flight interlock. A role snapshot may outlive the lease and is not proof of continued lock ownership. Lock files must remain in a trusted directory and not be deleted/replaced during use. No real identity evidence, active task integration or calibration verification claimed.
 
 Added five tests covering independent store instances, concurrent writer, blocked save/rollback/second session, invalid revisions, exception cleanup and proposed role replacement between sessions. CI/local results pending. Runtime binding to real aircraft remains outstanding; Phase 2 offline configuration foundation is distinct from runtime integration.
+
+## Phase 2.3C closure and Phase 2.4 consolidated review (2026-12-16)
+
+User-provided WSL transcript at `adfc6466cc1e3f447d2448666519343f2e88bc33`: clean initial worktree and branch/SHA checks passed, pip check passed, five lease tests passed, all ten allowlisted offline entries passed, final marker `[PASS] PHASE 2.3C LOCAL VERIFICATION`. Cloud [run 49713193950](https://github.com/Li-Yuhang7683/multi_uav/actions/runs/49713193950), job 153138473031, at the same code SHA independently passed. Logs show 34 unittest cases across six unittest entry points plus four script-based regression entry points, final `Offline regression: 10/10 passed`. These are not 34 independent system-level tests or hardware evidence.
+
+Reviewed current Phase 2 production modules and changed-file inventory against Phase 1 closure `a57df9e0149e9ecfd4f5cdf5ba37a7c7960e5706`. This is a targeted review of the Phase 2 increment, not a new full repository audit. The existing mission console changes are status labels only; original live flight entry points remain unchanged.
+
+| Acceptance item | Result |
+| --- | --- |
+| Stable identity independent of role; multiple candidate profiles; pair swap/replacement | Offline PASS |
+| Strict schema, validation, existing indoor/SITL read-only migration | Offline PASS |
+| Atomic journal, revision conflicts, rollback | Offline PASS |
+| Role snapshot and offline console compatibility | Offline PASS |
+| Read-only role/configuration inspection and calibration declaration reporting | Offline PASS |
+| Cooperative lease for offline configuration session | Offline PASS |
+| Actual connected identity, runtime role binding and active-task interlock | OPEN |
+| Same physical vehicle across indoor and outdoor profiles | OPEN |
+| SITL, real vehicle tests, verified calibration and safety authorization | NOT RUN |
+
+### Review findings and integration gates
+
+1. The role snapshot digest covers the exported vehicle configuration, not the contents of externally referenced calibration files, geometry, geofences or parameter backups. The inspection tool labels declarations unverified. A later runtime must independently track all applicable configuration versions and localization validity; no digest here is a flight authorization.
+2. Current schema assigns exactly one environment to each profile and globally reserves IDs/endpoints even when disabled. Shared physical identity across multiple environments needs an explicit model in Phase 3, not duplicated conflicting vehicle identities.
+3. The old run_formation_mission.py and run_formation_live.py still rely on fixed pair/endpoint checks. Do not remove these safeguards based on the offline model. Actual runtime integration and identity/availability checks are outstanding and belong to the unified runtime validation in Phase 5, then SITL and hardware gates.
+4. Journal locks are advisory and per local path; all writers must cooperate, the trusted directory and lock files must be controlled, and old clients/direct filesystem edits bypass them. Authentication, real task lifecycle binding, managed path policy and history retention remain service-level work. Registry properties are read-only publicly, not a hostile-code security boundary. The declaration inspector accepts arbitrary-size Python integers as numeric metadata; representability and physical bounds must be checked before use as localization input.
+5. Additional profile metadata (physical dimensions, geometry, motion/safety configuration, parameter backup references, acceptance records) is incomplete and belongs to their corresponding later phases. The schema remains provisional. The historical 3000 ms freshness settings remain unapproved for final flight acceptance.
+
+Decision: freeze the tested Phase 2 **offline configuration foundation** at the code SHA above. Do not label full runtime integration or V1 flight capability complete. No further splitting of the basic configuration phase is required to start the independent offline localization work. The next development priority is Phase 3 offline localization design/validation, preserving the existing flight paths and addressing the multi-environment identity/configuration model. Full Phase 2 integration gate remains open until the runtime/SITL acceptance evidence exists. Do not merge to main or authorize real flight on this basis.
+
+This closure changes documentation only. No new flight tests, production configuration modifications, or source behavior changes.
