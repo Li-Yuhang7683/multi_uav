@@ -114,3 +114,9 @@ Remaining implementation/verification gates:
 Next stage is Step 4: first a bounded simulation-only operating entry point and acceptance of the operator interaction; then dual-instance SITL and read-only/no-prop ground feedback checks before separate hardware safety review. Keep the one-leader/one-follower five-stage scope. No broad platform, new geometry types or real-flight activation in this closure.
 
 This document-only closure changes no executable code. Code acceptance baseline remains the SHA above. Closure commit CI is separate; no new local code regression is required solely for this documentation update.
+
+## Step 4.1 — standalone synthetic console (2026-12-16)
+
+Document-only Step 3 closure at 40feda295904a33fc9b3e2a65676ddb521ab9f4d passed [CI 49745641448](https://github.com/Li-Yuhang7683/multi_uav/actions/runs/49745641448).
+
+Run from repository root with `python -m scripts.relative_simulation`. Commands: next (one synthetic stage), status, fault (synthetic missing leader), stop, quit. EOF and exceptions stop the memory sender. The fixed regression fixture is not measured aircraft geometry or a flight parameter recommendation. No transport, hardware, external profile/target options or SITL connections. Virtual time only; each confirmed stage is bounded to 600 updates plus 20 hold updates. Between commands the simulation clock pauses, so this console is not a real-time hold controller. Existing navigator and target checks are reused with ideal feedback. The explicit fault command runs between stages, not asynchronously during a stage; Step 3.3 still covers in-motion fault injection. Completion and stop close the memory sender, not actual PX4 handover. No change to production controller or safety code. Five CLI tests added to offline whitelist (24 entries). CI/local acceptance pending.
