@@ -6,9 +6,6 @@ from state.vehicle_state import Vector3, Quaternion
 from localization.models import finite_number, identifier
 from vehicles.profiles import VehicleRegistry
 
-PURPOSES = ("PHYSICAL_OCCUPANCY", "PROTECTION", "VIRTUAL_INTERACTION")
-
-
 @dataclass(frozen=True)
 class BoxComponent:
     """Box full side lengths in meters; center relative to declared body origin.
@@ -17,15 +14,12 @@ class BoxComponent:
     measurement, collision clearance or overlap permission is implied.
     """
     component_id: str
-    purpose: str
     size_m: Vector3
     center_m: Vector3
     orientation_wxyz: Quaternion
 
     def __post_init__(self):
         identifier(self.component_id, "component_id")
-        if self.purpose not in PURPOSES:
-            raise ValueError("Unsupported component purpose")
         for vector in (self.size_m, self.center_m):
             if not isinstance(vector, Vector3) or not all(
                 finite_number(v) for v in vector.as_tuple()
@@ -48,8 +42,8 @@ class BodyEnvelope:
     """Union of declared boxes attached to a stable aircraft identity.
 
     The body reference is an explicit label, not a measured FC origin.
-    BODY_FLU: forward, left, up. Not PX4 FRD. Components with different
-    purposes remain separate; an interaction volume grants no permission.
+    BODY_FLU: forward, left, up. Not PX4 FRD. Every component belongs to
+    the same rigid safety envelope; there are no component purpose classes.
     """
     vehicle_id: str
     body_reference: str
@@ -67,13 +61,6 @@ class BodyEnvelope:
             raise ValueError("Expected nonempty immutable box components")
         if len({c.component_id for c in self.components}) != len(self.components):
             raise ValueError("Duplicate component ID")
-        if not any(c.purpose == "PHYSICAL_OCCUPANCY" for c in self.components):
-            raise ValueError("Physical occupancy declaration required")
-
-    def by_purpose(self, purpose):
-        if purpose not in PURPOSES:
-            raise ValueError("Unsupported component purpose")
-        return tuple(c for c in self.components if c.purpose == purpose)
 
 
 @dataclass(frozen=True)

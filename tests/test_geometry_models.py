@@ -1,5 +1,5 @@
 """Synthetic geometry declaration regressions. No operational dimensions."""
-from dataclasses import FrozenInstanceError, replace
+from dataclasses import FrozenInstanceError, fields, replace
 import math
 import unittest
 
@@ -8,9 +8,9 @@ from state.vehicle_state import Vector3, Quaternion
 from vehicles.profiles import VehicleProfile, VehicleRegistry, FormationBinding
 
 
-def box(name, purpose="PHYSICAL_OCCUPANCY"):
+def box(name):
     # Arbitrary unit-scale geometric fixture, not a physical aircraft model.
-    return BoxComponent(name, purpose, Vector3(2, 3, 4), Vector3(0, 0, 0),
+    return BoxComponent(name, Vector3(2, 3, 4), Vector3(0, 0, 0),
                         Quaternion(1, 0, 0, 0))
 
 
@@ -35,20 +35,17 @@ class GeometryTests(unittest.TestCase):
         self.assertEqual(self.envelope.components[0].size_m, Vector3(2,3,4))
         self.assertEqual(self.envelope.components[1].size_m, Vector3(1,1,1))
         self.assertEqual(self.envelope.components[1].center_m, Vector3(0,0,2.5))
-        self.assertEqual(self.envelope.by_purpose("PHYSICAL_OCCUPANCY"),
-                         (self.lower,self.upper))
+        self.assertEqual(self.envelope.components, (self.lower,self.upper))
 
-    def test_component_purposes_are_distinct(self):
-        protection = box("padding","PROTECTION")
-        virtual = box("virtual","VIRTUAL_INTERACTION")
-        envelope = replace(self.envelope, components=(self.lower,protection,virtual))
-        self.assertEqual(envelope.by_purpose("PHYSICAL_OCCUPANCY"),(self.lower,))
-        self.assertEqual(envelope.by_purpose("PROTECTION"),(protection,))
-        self.assertEqual(envelope.by_purpose("VIRTUAL_INTERACTION"),(virtual,))
-        with self.assertRaises(ValueError):
-            replace(envelope, components=(virtual,protection))
-        with self.assertRaises(ValueError):
-            envelope.by_purpose("ALLOW_COLLISION")
+    def test_all_boxes_form_one_safety_envelope(self):
+        third = box("third")
+        envelope = replace(self.envelope, components=(self.lower,self.upper,third))
+        self.assertEqual(envelope.components,(self.lower,self.upper,third))
+        self.assertEqual({f.name for f in fields(BoxComponent)},
+                         {"component_id","size_m","center_m","orientation_wxyz"})
+        self.assertFalse(hasattr(envelope,"by_purpose"))
+        with self.assertRaises(TypeError):
+            replace(self.lower,purpose="VIRTUAL_INTERACTION")
 
     def test_independent_orientation(self):
         q = Quaternion(math.sqrt(0.5),0,0,math.sqrt(0.5))
@@ -65,7 +62,7 @@ class GeometryTests(unittest.TestCase):
             {"orientation_wxyz":Quaternion(2,0,0,0)},
             {"orientation_wxyz":Quaternion(True,0,0,0)},
             {"orientation_wxyz":Quaternion(float("nan"),0,0,0)},
-            {"purpose":"UNKNOWN"}, {"component_id":""},
+            {"component_id":""},
         ):
             with self.subTest(changes=changes),self.assertRaises(ValueError):
                 replace(self.lower, **changes)
