@@ -1,0 +1,1 @@
+"""Offline geometry data declarations."""
