@@ -21,3 +21,15 @@ Added explicit WGS84 geodetic point and geographic origin declarations. Mission,
 Reference manifest hashes supplied nonempty origin/calibration bytes plus the catalog digest. Missing/extra references reject. Byte-level fingerprint only, not authenticated provenance, atomic capture of external files, or calibration validity. Caller remains responsible for acquiring trusted bytes. No integration into existing mission snapshot, store or flight code.
 
 Eight synthetic offline tests cover WGS84 axis fixtures, ENU/ECEF round-trip, reference-kind separation, altitude/type failures and content fingerprint change detection. No dependencies added. CI/local acceptance pending. Remaining: indoor/outdoor observation adapters, source/session validity, actual EKF-origin evidence and runtime integration. No flight authorization.
+
+## Phase 3.2 closure (2026-12-16)
+
+User WSL transcript at `890ea97b8b003b8828e7663363b288dbf5f5865b`: exact SHA and pip check, eight reference/geodesy tests and 12/12 offline entries passed, marker `[PASS] PHASE 3.2 LOCAL VERIFICATION`. [CI 49726709345](https://github.com/Li-Yuhang7683/multi_uav/actions/runs/49726709345) succeeded.
+
+## Phase 3.3 — offline recorded observation adapters
+
+Read-only adapters share LocalizationObservation. Indoor adapter inspects a coherent recorded VehicleState.world rather than reapplying a transform. Checks declared axes, configured identity metadata, legacy calibration reference, transform flag and position presence. The existing world state lacks a named origin/session content fingerprint; the caller must supply coherent records and matching site provenance. No activation, no claim of observed identity or verified origin. Existing estimator position flags can downgrade the report only, not authorize it. The recorded reset value has no freshness guarantee at this stage.
+
+Outdoor adapter accepts an explicitly geodetic recorded fused or synthetic position, rejects raw GNSS labels and mismatched reference/datum, and uses the Phase 3.2 inspection math to express it in the declared mission ENU. No live decoder, velocity inference, heading, RTK quality inference, PX4 local NED origin mapping or control API. Unknown/orthometric heights remain unsupported for conversion. Both adapters are for offline inspection; no navigation/flight path is connected. Timestamp/reset freshness and session validity policy are outstanding for Phase 3.4.
+
+Eight synthetic tests cover legacy world snapshot preservation, mismatched identity/axes/calibration, missing data, unknown flags, shared identity and common observation type, wrong geographic origin and datum, raw GNSS rejection, and disabled profiles. No real coordinates or hardware tests. CI/local acceptance pending.
