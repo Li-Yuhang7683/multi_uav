@@ -504,6 +504,106 @@ def test_yaw_freshness_boundary():
     print("[PASS] Actual default yaw freshness boundary")
 
 
+def test_manual_stage_gate_and_takeover(*, after_arrival, mode_exit):
+    """Exercise actual navigator with an in-memory sender and ideal feedback.
+
+    No two-aircraft movement, real telemetry, transport or flight authority.
+    """
+    now = 1_000_000_000
+    target = session.build_route(START, guard, cruise_height=HEIGHT)[0]
+    position, local_yaw = START, 0.0
+    last_position, last_yaw = position, local_yaw
+    packets = []
+    offboard = False
+
+    def sender(x, y, z, *, yaw):
+        nonlocal last_position, last_yaw
+        last_position = transform.local_to_world_position(Vector3(x, y, z))
+        last_yaw = yaw
+        assert guard.check_target(last_position, frame="WORLD_FLU").accepted
+        packets.append((last_position, yaw))
+        return True
+
+    nav = YawWaypointNavigator(
+        vehicle_name="body_4",
+        transform=transform,
+        target_guard=guard,
+        sender=sender,
+        target_yaw_rad=math.radians(90),
+    )
+
+    def tick(*, navigate=False, stop=False, exit_mode=False):
+        nonlocal now, position, local_yaw, offboard
+        now += STEP_NS
+        dt = STEP_NS / 1e9
+        previous_position, previous_yaw = position, local_yaw
+        position, local_yaw = last_position, last_yaw
+        velocity = Vector3(*((p-q)/dt for p,q in
+            zip(position.as_tuple(),previous_position.as_tuple())))
+        rate = yaw_error(local_yaw, previous_yaw) / dt
+        if nav.fsm.phase is OffboardPhase.WAIT_OFFBOARD:
+            offboard = True
+        if exit_mode:
+            offboard = False
+        return nav.update(
+            make_state(now,position,velocity,local_yaw,rate),
+            flight_authorized=True,airborne=True,offboard=offboard,
+            navigate_requested=navigate,stop_requested=stop,now_ns=now,
+        )
+
+    nav.start(make_state(now,START,ZERO,local_yaw,0.0),target,
+              flight_authorized=True,airborne=True,offboard=False,now_ns=now)
+    try:
+        for _ in range(600):
+            result = tick()
+            assert result.phase is not OffboardPhase.ABORTED, result.reason
+            if nav.yaw_aligned and result.phase is OffboardPhase.HOLD:
+                break
+        else:
+            raise AssertionError("Synthetic heading alignment did not finish")
+
+        count = len(packets)
+        for _ in range(20):
+            result = tick()
+            assert result.phase is OffboardPhase.HOLD
+            assert not result.completed
+        assert len(packets) > count
+        assert all(p == START for p,_ in packets)
+
+        if after_arrival:
+            for _ in range(600):
+                result = tick(navigate=True)
+                assert result.phase is not OffboardPhase.ABORTED, result.reason
+                if result.completed:
+                    break
+            else:
+                raise AssertionError("Synthetic first leg did not finish")
+            count = len(packets)
+            for _ in range(20):
+                result = tick()
+                assert result.phase is OffboardPhase.HOLD
+                assert result.completed
+            assert len(packets) > count
+            assert all(p == target for p,_ in packets[count:])
+
+        count = len(packets)
+        result = tick(stop=not mode_exit,exit_mode=mode_exit)
+        assert result.phase is OffboardPhase.ABORTED
+        assert result.reason == ("OFFBOARD_MODE_LOST" if mode_exit else "OPERATOR_STOP")
+        assert not nav.streamer.running
+        assert len(packets) == count
+        # Even a later synthetic navigation request cannot restart it.
+        result = tick(navigate=True)
+        assert result.phase is OffboardPhase.ABORTED
+        assert len(packets) == count
+    finally:
+        nav.streamer.stop()
+
+    print("[PASS] Manual stage gate and terminal stream stop:",
+          "after arrival" if after_arrival else "after alignment",
+          "mode exit" if mode_exit else "operator stop")
+
+
 test_yaw_freshness_boundary()
 
 print("========== NORMAL XYZ + YAW TEST ==========")
@@ -523,6 +623,11 @@ run_case(0, 90, "STALE_YAW")
 
 print("\n========== YAW TRACKING ERROR TEST ==========")
 run_case(0, 90, "YAW_TRACKING")
+
+print("\n========== MANUAL STAGE GATE TEST ==========")
+for after_arrival in (False,True):
+    for mode_exit in (False,True):
+        test_manual_stage_gate_and_takeover(after_arrival=after_arrival,mode_exit=mode_exit)
 
 print("\n[PASS] All XYZ + Yaw mission integration tests passed")
 print("Real UDP packets: 0")
