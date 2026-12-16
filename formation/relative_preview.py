@@ -1,0 +1,91 @@
+"""Pure coordinate math and static rehearsal illustrations.
+
+No telemetry, sender, aircraft control, route execution or safety authorization.
+"""
+from dataclasses import dataclass
+import math
+
+from localization.models import finite_number, identifier
+from state.vehicle_state import Vector3
+from state.yaw_state import wrap_angle
+from .relative_task import RelativeTask
+from .relative_sequence import Stage
+
+
+def _vector(value):
+    if not isinstance(value,Vector3) or not all(finite_number(v) for v in value.as_tuple()):
+        raise ValueError("Invalid Cartesian vector")
+    return value
+
+
+@dataclass(frozen=True)
+class IllustrativePose:
+    """Synthetic pose in a common right-handed Z-up frame.
+
+    Heading is measured from world +X toward +Y, in radians.
+    This is not a validated measurement.
+    """
+    vehicle_id: str
+    frame_id: str
+    position_m: Vector3
+    yaw_rad: float
+
+    def __post_init__(self):
+        identifier(self.vehicle_id,"vehicle_id")
+        identifier(self.frame_id,"frame_id")
+        _vector(self.position_m)
+        if not finite_number(self.yaw_rad) or not -math.pi <= self.yaw_rad <= math.pi:
+            raise ValueError("Expected normalized heading")
+
+    def to_world(self, offset):
+        offset = _vector(offset)
+        c,s = math.cos(self.yaw_rad),math.sin(self.yaw_rad)
+        p = self.position_m
+        return _vector(Vector3(p.x+c*offset.x-s*offset.y,
+                               p.y+s*offset.x+c*offset.y,
+                               p.z+offset.z))
+
+    def to_relative(self, position):
+        position = _vector(position)
+        p = self.position_m
+        x,y,z = position.x-p.x,position.y-p.y,position.z-p.z
+        c,s = math.cos(self.yaw_rad),math.sin(self.yaw_rad)
+        return _vector(Vector3(c*x+s*y,-s*x+c*y,z))
+
+
+@dataclass(frozen=True)
+class StageIllustration:
+    stage: Stage
+    relative_position_m: Vector3
+    world_position_m: Vector3
+    world_yaw_rad: float
+
+
+def illustrate(task, leader, follower, localization, registry):
+    """Illustrate nominal stage endpoints only, using frozen synthetic poses.
+
+    Assumes exact arrival at each preceding endpoint. Does not assess
+    feasibility, clearance, state validity, time, or continuous paths.
+    """
+    if not isinstance(task,RelativeTask):
+        raise ValueError("Expected relative task")
+    task.validate_references(localization,registry)
+    for pose,vehicle_id in ((leader,task.leader_vehicle_id),(follower,task.follower_vehicle_id)):
+        if (not isinstance(pose,IllustrativePose) or pose.vehicle_id != vehicle_id
+                or pose.frame_id != task.frame_id):
+            raise ValueError("Illustration identity/frame mismatch")
+    initial = leader.to_relative(follower.position_m)
+    if initial.z > task.upper_height_m:
+        raise ValueError("Declared ascent endpoint below initial height")
+    first,final = task.first_horizontal,task.final_horizontal
+    yaw = wrap_angle(leader.yaw_rad+math.radians(task.relative_yaw_deg))
+    points = (
+        (Stage.ALIGN_YAW,initial),
+        (Stage.ASCEND,Vector3(initial.x,initial.y,task.upper_height_m)),
+        (Stage.TRANSIT,Vector3(first.forward_m,first.left_m,task.upper_height_m)),
+        (Stage.DESCEND,Vector3(first.forward_m,first.left_m,task.lower_height_m)),
+        (Stage.FINAL_TRANSIT,Vector3(final.forward_m,final.left_m,task.lower_height_m)),
+    )
+    return tuple(StageIllustration(stage,p,
+        follower.position_m if stage is Stage.ALIGN_YAW else leader.to_world(p),yaw)
+        for stage,p in points)
