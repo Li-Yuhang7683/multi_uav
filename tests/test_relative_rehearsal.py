@@ -770,9 +770,11 @@ class MixedReferenceRehearsalTests(unittest.TestCase):
         stream,now = self.captured_stream_review()
         self.assert_record(stream,(24,13,-28),90-math.degrees(.3))
         self.assertIsNone(stream.review.reference_mode)
-        self.assertAlmostEqual(stream.records[0][2],22)
-        self.assertAlmostEqual(stream.records[0][3],11)
-        self.assertAlmostEqual(stream.records[30][3],12)
+        # Recorder tuple: (time_ns, local_x, local_y, local_z, local_yaw).
+        for actual, expected in zip(stream.records[0][1:4], (22,11,-26)):
+            self.assertAlmostEqual(actual,expected)
+        for actual, expected in zip(stream.records[30][1:4], (22,12,-26)):
+            self.assertAlmostEqual(actual,expected)
         now += 50_000_000
         self.assertTrue(stream.tick(self.moved,self.entry,self.mock_flight(6),now_ns=now))
         self.assert_record(stream,(24,13,-28),90-math.degrees(.3))
