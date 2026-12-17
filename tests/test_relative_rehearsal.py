@@ -5,10 +5,10 @@ from dataclasses import replace
 from localization.diagnostics import DiagnosticReport, DiagnosticContext, DiagnosticLimits, OfflineLocalizationDiagnostics, RecordedEvidence
 from localization.models import LocalizationObservation
 
-from formation.relative_rehearsal import OfflineRehearsal, MockOutcome
-from formation.relative_sequence import STAGES, Stage, ReviewStatus
+from formation.relative_rehearsal import OfflineRehearsal, MockOutcome, MixedReferenceRehearsal
+from formation.relative_sequence import STAGES, Stage, ReviewStatus, MixedReviewStatus
 from formation.relative_preview import IllustrativePose
-from formation.relative_task import RelativeTask, HorizontalOffset
+from formation.relative_task import RelativeTask, HorizontalOffset, MixedReviewPlan, RelativeWaypoint
 from localization.models import MissionFrame, LocalizationAssignment
 from localization.configuration import LocalizationCatalog
 from vehicles.profiles import VehicleProfile, VehicleRegistry
@@ -167,6 +167,135 @@ class RehearsalTests(unittest.TestCase):
             rehearsal = self.make_rehearsal()
             rehearsal.inspect_leader(pose,good,position_limit_m=distance,yaw_limit_rad=yaw)
             self.assertEqual(rehearsal.termination,"REFERENCE_POLICY_INVALID")
+
+
+
+class MixedReferenceRehearsalTests(unittest.TestCase):
+    def setUp(self):
+        self.registry = VehicleRegistry(tuple(
+            VehicleProfile(f"id-{i}",f"candidate-{i}",i,1,f"192.0.2.{i}",
+                           14550,15000+i,True,"sitl") for i in (1,2)
+        ),source_system_id=245)
+        self.catalog = LocalizationCatalog(
+            (MissionFrame("site","sitl","WORLD_FLU","origin","SITE_RELATIVE"),),
+            (LocalizationAssignment("id-1","site"),LocalizationAssignment("id-2","site")))
+        self.plan = MixedReviewPlan("id-1","id-2","site",15,3,
+                                    HorizontalOffset(1,2),1,
+                                    (RelativeWaypoint(3,-2,4,20),
+                                     RelativeWaypoint(-1,2,-1,-30)))
+        self.entry = IllustrativePose("id-2","site",Vector3(12,24,29),0)
+        self.leader = IllustrativePose("id-1","site",Vector3(10,20,30),math.pi/2)
+        self.moved = replace(self.leader, position_m=Vector3(30,40,50), yaw_rad=0)
+
+    def make_review(self, plan=None):
+        return MixedReferenceRehearsal(plan or self.plan,self.entry,self.catalog,self.registry)
+
+    def assert_xyz(self, record, expected):
+        self.assertIsNotNone(record)
+        for value, target in zip(record.world_position_m.as_tuple(), expected):
+            self.assertAlmostEqual(value,target,places=10)
+
+    def advance_prefix(self, review):
+        for stage in ("ALIGN_YAW","ASCEND","TRANSIT","DESCEND"):
+            review.confirm(stage)
+            if stage == "ASCEND":
+                review.record_mock_arrival(stage,ascent_world_height_m=33.25)
+            else:
+                review.record_mock_arrival(stage)
+
+    def test_mixed_prefix_uses_fixed_entry_and_explicit_held_height(self):
+        review = self.make_review()
+        self.assertIsNone(review.preview(self.leader))
+        review.confirm("ALIGN_YAW")
+        self.assert_xyz(review.preview(self.leader),(12,24,29))
+        review.record_mock_arrival("ALIGN_YAW")
+        self.assert_xyz(review.preview(self.moved),(12,24,29))
+        self.assertAlmostEqual(math.degrees(review.preview(self.moved).world_yaw_rad),15)
+        review.confirm("ASCEND")
+        self.assert_xyz(review.preview(self.leader),(12,24,33))
+        review.record_mock_arrival("ASCEND",ascent_world_height_m=33.25)
+        self.assert_xyz(review.preview(self.moved),(12,24,53))
+        review.confirm("TRANSIT")
+        self.assert_xyz(review.preview(self.leader),(8,21,33.25))
+        review.record_mock_arrival("TRANSIT")
+        self.assert_xyz(review.preview(self.moved),(31,42,33.25))
+        self.assertEqual(review.held_world_height_m,33.25)
+        review.confirm("DESCEND")
+        self.assert_xyz(review.preview(self.leader),(8,21,31))
+        review.record_mock_arrival("DESCEND")
+        self.assert_xyz(review.preview(self.moved),(31,42,51))
+
+    def test_waiting_recomputes_same_relative_waypoint_until_confirmation(self):
+        review = self.make_review()
+        self.advance_prefix(review)
+        review.confirm("P1")
+        self.assert_xyz(review.preview(self.leader),(12,23,34))
+        review.record_mock_arrival("P1")
+        state = review.review
+        self.assertEqual(state.next_stage,"P2")
+        for _ in range(3):
+            self.assert_xyz(review.preview(self.moved),(33,38,54))
+            self.assert_xyz(review.preview(self.leader),(12,23,34))
+            self.assertAlmostEqual(math.degrees(review.preview(self.moved).world_yaw_rad),20)
+            self.assertIs(review.review,state)
+        review.confirm("P2")
+        self.assert_xyz(review.preview(self.moved),(29,42,49))
+        review.record_mock_arrival("P2")
+        self.assertIs(review.review.status,MixedReviewStatus.FINAL_HOLD)
+        self.assert_xyz(review.preview(self.leader),(8,19,29))
+        self.assertAlmostEqual(math.degrees(review.preview(self.leader).world_yaw_rad),60)
+
+    def test_invalid_arrival_does_not_change_stage_or_capture(self):
+        review = self.make_review()
+        review.confirm("ALIGN_YAW")
+        state = review.review
+        with self.assertRaises(ValueError):
+            review.record_mock_arrival("ALIGN_YAW",ascent_world_height_m=33)
+        self.assertIs(review.review,state)
+        review.record_mock_arrival("ALIGN_YAW")
+        review.confirm("ASCEND")
+        state = review.review
+        for bad in (None,True,float("nan"),float("inf")):
+            with self.assertRaises(ValueError):
+                review.record_mock_arrival("ASCEND",ascent_world_height_m=bad)
+            self.assertIs(review.review,state)
+            self.assertIsNone(review.held_world_height_m)
+        review.record_mock_arrival("ASCEND",ascent_world_height_m=33.25)
+        with self.assertRaises(ValueError):
+            review.record_mock_arrival("ASCEND",ascent_world_height_m=9)
+        self.assertEqual(review.held_world_height_m,33.25)
+
+    def test_stop_fault_and_wrong_reference_no_preview(self):
+        for action in ("stop","fault"):
+            review = self.make_review()
+            self.advance_prefix(review)
+            review.confirm("P1")
+            review.record_mock_arrival("P1")
+            getattr(review,action)()
+            self.assertIsNone(review.preview(self.leader))
+            with self.assertRaises(ValueError):
+                review.confirm("P2")
+        for bad in (None,replace(self.leader,vehicle_id="other"),
+                    replace(self.leader,frame_id="other")):
+            review = self.make_review()
+            review.confirm("ALIGN_YAW")
+            with self.assertRaises(ValueError):
+                review.preview(bad)
+            self.assertIs(review.review.status,MixedReviewStatus.FAULT)
+            self.assertIsNone(review.preview(self.leader))
+
+    def test_plan_validation_and_zero_subsequent_waypoints(self):
+        for changes in (dict(waypoints=[]),dict(waypoints=(object(),)),
+                        dict(upper_height_m=0),dict(lower_height_m=3),
+                        dict(relative_yaw_deg=181),dict(leader_vehicle_id="id-2")):
+            with self.assertRaises(ValueError):
+                replace(self.plan,**changes)
+        with self.assertRaises(ValueError):
+            MixedReferenceRehearsal(self.plan,self.leader,self.catalog,self.registry)
+        review = self.make_review(replace(self.plan,waypoints=()))
+        self.advance_prefix(review)
+        self.assertIs(review.review.status,MixedReviewStatus.FINAL_HOLD)
+        self.assert_xyz(review.preview(self.moved),(31,42,51))
 
 
 if __name__ == "__main__":

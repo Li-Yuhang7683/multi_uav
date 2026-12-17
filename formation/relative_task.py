@@ -100,3 +100,42 @@ class RelativeWaypointTask:
     def validate_references(self, localization, registry):
         """Check declarations only, reusing the legacy reference contract."""
         RelativeTask.validate_references(self, localization, registry)
+
+
+@dataclass(frozen=True)
+class MixedReviewPlan:
+    """Immutable display-only declaration for the mixed-reference rehearsal.
+
+    Initial four stages share one relative heading. Descent reuses the
+    first horizontal offset; later points have independent XYZ and heading.
+    No actual altitude, path, clearance or execution approval is implied.
+    """
+    leader_vehicle_id: str
+    follower_vehicle_id: str
+    frame_id: str
+    relative_yaw_deg: float
+    upper_height_m: float
+    first_horizontal: HorizontalOffset
+    lower_height_m: float
+    waypoints: tuple[RelativeWaypoint, ...]
+
+    def __post_init__(self):
+        for label in ("leader_vehicle_id", "follower_vehicle_id", "frame_id"):
+            identifier(getattr(self, label), label)
+        if self.leader_vehicle_id == self.follower_vehicle_id:
+            raise ValueError("Distinct aircraft required")
+        if not all(finite_number(v) for v in (
+                self.relative_yaw_deg, self.upper_height_m, self.lower_height_m)):
+            raise ValueError("Invalid mixed review number")
+        if not -180 <= self.relative_yaw_deg <= 180:
+            raise ValueError("Relative yaw outside declared range")
+        if self.upper_height_m <= 0 or self.lower_height_m >= self.upper_height_m:
+            raise ValueError("Inconsistent declared height order")
+        if not isinstance(self.first_horizontal, HorizontalOffset):
+            raise ValueError("Expected first horizontal offset")
+        if (not isinstance(self.waypoints, tuple)
+                or not all(isinstance(p, RelativeWaypoint) for p in self.waypoints)):
+            raise ValueError("Expected immutable relative waypoint tuple")
+
+    def validate_references(self, localization, registry):
+        RelativeTask.validate_references(self, localization, registry)

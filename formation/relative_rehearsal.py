@@ -5,8 +5,9 @@ from localization.diagnostics import DiagnosticReport
 from localization.models import finite_number
 from state.yaw_state import yaw_error
 
-from .relative_preview import IllustrativePose, illustrate
-from .relative_sequence import SequenceReview, ReviewStatus
+from .relative_preview import IllustrativePose, illustrate, illustrate_reference
+from .relative_sequence import SequenceReview, ReviewStatus, MixedSequenceReview
+from .relative_task import MixedReviewPlan, HorizontalOffset
 
 
 class MockOutcome(Enum):
@@ -96,4 +97,91 @@ class OfflineRehearsal:
         if reason is not None:
             self._review = self._review.fault()
             self._termination = reason
+        return self._review
+
+
+class MixedReferenceRehearsal:
+    """In-memory display adapter, not a mission runtime.
+
+    Entry and leader poses are explicit synthetic inputs. Ascent arrival
+    includes a hypothetical world height, not a measured arrival. No timers,
+    transport, mode ownership, control, path checks or readiness determination.
+    """
+
+    def __init__(self, plan, entry, localization, registry):
+        if not isinstance(plan, MixedReviewPlan):
+            raise ValueError("Expected mixed review plan")
+        plan.validate_references(localization, registry)
+        if (not isinstance(entry, IllustrativePose)
+                or (entry.vehicle_id, entry.frame_id) !=
+                   (plan.follower_vehicle_id, plan.frame_id)):
+            raise ValueError("Entry identity/frame mismatch")
+        self._plan = plan
+        self._entry = entry
+        self._review = MixedSequenceReview(len(plan.waypoints))
+        self._held_world_height_m = None
+
+    @property
+    def review(self):
+        return self._review
+
+    @property
+    def held_world_height_m(self):
+        return self._held_world_height_m
+
+    def confirm(self, expected_stage):
+        self._review = self._review.confirm(expected_stage)
+        return self._review
+
+    def record_mock_arrival(self, expected_stage, *, ascent_world_height_m=None):
+        next_review = self._review.record_mock_arrival(expected_stage)
+        if expected_stage == "ASCEND":
+            if not finite_number(ascent_world_height_m):
+                raise ValueError("Explicit synthetic ascent arrival height required")
+            self._held_world_height_m = ascent_world_height_m
+        elif ascent_world_height_m is not None:
+            raise ValueError("Unexpected synthetic ascent height")
+        self._review = next_review
+        return self._review
+
+    def preview(self, leader):
+        """Recompute only the selected display reference; never select next stage."""
+        mode = self._review.reference_mode
+        if self._review.terminal:
+            return None
+        plan = self._plan
+        if (not isinstance(leader, IllustrativePose)
+                or (leader.vehicle_id, leader.frame_id) !=
+                   (plan.leader_vehicle_id, plan.frame_id)):
+            self.fault()
+            raise ValueError("Leader illustration identity/frame mismatch")
+        if mode is None:
+            return None
+        kwargs = dict(mode=mode, relative_yaw_deg=plan.relative_yaw_deg)
+        if mode == "ASCEND":
+            kwargs["relative_height_m"] = plan.upper_height_m
+        elif mode == "TRANSIT":
+            kwargs["horizontal"] = plan.first_horizontal
+            kwargs["held_world_height_m"] = self._held_world_height_m
+        elif mode == "RELATIVE_XYZ":
+            if self._review.active_stage == "DESCEND":
+                kwargs["horizontal"] = plan.first_horizontal
+                kwargs["relative_height_m"] = plan.lower_height_m
+            else:
+                point = plan.waypoints[int(self._review.active_stage[1:]) - 1]
+                kwargs["horizontal"] = HorizontalOffset(point.forward_m, point.left_m)
+                kwargs["relative_height_m"] = point.up_m
+                kwargs["relative_yaw_deg"] = point.relative_yaw_deg
+        try:
+            return illustrate_reference(leader, self._entry, **kwargs)
+        except ValueError:
+            self.fault()
+            raise
+
+    def stop(self):
+        self._review = self._review.stop()
+        return self._review
+
+    def fault(self):
+        self._review = self._review.fault()
         return self._review
