@@ -5,7 +5,11 @@ from dataclasses import replace
 from localization.diagnostics import DiagnosticReport, DiagnosticContext, DiagnosticLimits, OfflineLocalizationDiagnostics, RecordedEvidence
 from localization.models import LocalizationObservation
 
-from formation.relative_rehearsal import OfflineRehearsal, MockOutcome, MixedReferenceRehearsal
+from formation.relative_rehearsal import (
+    OfflineRehearsal, MockOutcome, MixedReferenceRehearsal,
+    EntryCaptureReview, EntryReviewPhase,
+)
+from controller.flight_feedback import FlightFeedback
 from formation.relative_sequence import STAGES, Stage, ReviewStatus, MixedReviewStatus
 from formation.relative_preview import IllustrativePose
 from formation.relative_task import RelativeTask, HorizontalOffset, MixedReviewPlan, RelativeWaypoint
@@ -296,6 +300,103 @@ class MixedReferenceRehearsalTests(unittest.TestCase):
         self.advance_prefix(review)
         self.assertIs(review.review.status,MixedReviewStatus.FINAL_HOLD)
         self.assert_xyz(review.preview(self.moved),(31,42,51))
+
+
+    def entry_review(self):
+        return EntryCaptureReview(self.plan,self.catalog,self.registry)
+
+    def mock_flight(self, mode=3, **changes):
+        feedback = FlightFeedback(True,True,mode==6,mode,0,
+                                  "OFFBOARD" if mode==6 else "POSCTL",True,True)
+        return replace(feedback,**changes)
+
+    def ready_entry_review(self):
+        review = self.entry_review()
+        review.observe(self.entry,self.mock_flight())
+        review.mark_mock_prestream_ready()
+        return review
+
+    def test_entry_capture_uses_first_confirmed_offboard_pose(self):
+        review = self.entry_review()
+        self.assertIs(review.phase,EntryReviewPhase.WAIT_POSITION)
+        self.assertIsNone(review.entry)
+        self.assertIs(review.observe(self.entry,self.mock_flight()),
+                      EntryReviewPhase.WAIT_PRESTREAM_REVIEW)
+        self.assertIsNone(review.entry)
+        review.mark_mock_prestream_ready()
+        moved = replace(self.entry,position_m=Vector3(13,25,30))
+        review.observe(moved,self.mock_flight())
+        self.assertIsNone(review.entry)
+        captured = replace(moved,position_m=Vector3(14,26,31),yaw_rad=.3)
+        self.assertIs(review.observe(captured,self.mock_flight(6)),EntryReviewPhase.CAPTURED)
+        self.assertEqual(review.entry,captured)
+        review.observe(self.entry,self.mock_flight(6))
+        self.assertEqual(review.entry,captured)
+        # Only exercise existing display math, not a control interface.
+        rehearsal = MixedReferenceRehearsal(self.plan,review.entry,self.catalog,self.registry)
+        rehearsal.confirm("ALIGN_YAW")
+        self.assert_xyz(rehearsal.preview(self.moved),(14,26,31))
+
+    def test_entry_requires_position_and_mock_prestream_order(self):
+        for observed_position in (False,True):
+            review = self.entry_review()
+            if observed_position:
+                review.observe(self.entry,self.mock_flight())
+            else:
+                with self.assertRaises(ValueError):
+                    review.mark_mock_prestream_ready()
+            self.assertIs(review.observe(self.entry,self.mock_flight(6)),
+                          EntryReviewPhase.FAULT)
+            self.assertEqual(review.reason,"UNEXPECTED_OFFBOARD")
+            self.assertIsNone(review.entry)
+        review = self.ready_entry_review()
+        with self.assertRaises(ValueError):
+            review.mark_mock_prestream_ready()
+        review.observe(self.entry,self.mock_flight(2))
+        self.assertEqual(review.reason,"INITIAL_POSITION_REQUIRED")
+
+    def test_entry_invalid_feedback_or_identity_never_captured(self):
+        for feedback in (None,self.mock_flight(6,heartbeat_fresh=False),
+                         self.mock_flight(6,landed_state_fresh=False),
+                         self.mock_flight(6,armed=False),
+                         self.mock_flight(6,airborne=False),
+                         self.mock_flight(6,offboard=False)):
+            review = self.ready_entry_review()
+            self.assertIs(review.observe(self.entry,feedback),EntryReviewPhase.FAULT)
+            self.assertEqual(review.reason,"MOCK_FEEDBACK_INVALID")
+            self.assertIsNone(review.entry)
+        for pose in (None,self.leader,replace(self.entry,frame_id="other")):
+            review = self.ready_entry_review()
+            self.assertIs(review.observe(pose,self.mock_flight(6)),EntryReviewPhase.FAULT)
+            self.assertEqual(review.reason,"MOCK_ENTRY_REFERENCE_INVALID")
+            self.assertIsNone(review.entry)
+
+    def test_entry_mode_exit_latches_and_does_not_recapture(self):
+        review = self.ready_entry_review()
+        review.observe(self.entry,self.mock_flight(6))
+        self.assertIs(review.observe(self.entry,self.mock_flight(3)),EntryReviewPhase.STOPPED)
+        self.assertEqual(review.reason,"MODE_EXIT")
+        moved = replace(self.entry,position_m=Vector3(20,30,40))
+        self.assertIs(review.observe(moved,self.mock_flight(6)),EntryReviewPhase.STOPPED)
+        self.assertEqual(review.entry,self.entry)
+        self.assertEqual(review.reason,"MODE_EXIT")
+
+    def test_entry_operator_stop_at_every_phase(self):
+        for stage in (0,1,2,3):
+            review = self.entry_review()
+            if stage>=1:
+                review.observe(self.entry,self.mock_flight())
+            if stage>=2:
+                review.mark_mock_prestream_ready()
+            if stage>=3:
+                review.observe(self.entry,self.mock_flight(6))
+            original = review.entry
+            self.assertIs(review.stop(),EntryReviewPhase.STOPPED)
+            self.assertEqual(review.reason,"OPERATOR_STOP")
+            self.assertIs(review.observe(self.entry,self.mock_flight(6)),EntryReviewPhase.STOPPED)
+            self.assertEqual(review.entry,original)
+            with self.assertRaises(ValueError):
+                review.mark_mock_prestream_ready()
 
 
 if __name__ == "__main__":

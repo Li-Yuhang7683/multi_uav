@@ -4,6 +4,7 @@ import math
 from localization.diagnostics import DiagnosticReport
 from localization.models import finite_number
 from state.yaw_state import yaw_error
+from controller.flight_feedback import FlightFeedback
 
 from .relative_preview import IllustrativePose, illustrate, illustrate_reference
 from .relative_sequence import SequenceReview, ReviewStatus, MixedSequenceReview
@@ -185,3 +186,96 @@ class MixedReferenceRehearsal:
     def fault(self):
         self._review = self._review.fault()
         return self._review
+
+
+class EntryReviewPhase(Enum):
+    WAIT_POSITION = "WAIT_POSITION"
+    WAIT_PRESTREAM_REVIEW = "WAIT_PRESTREAM_REVIEW"
+    WAIT_OFFBOARD = "WAIT_OFFBOARD"
+    CAPTURED = "CAPTURED"
+    STOPPED = "STOPPED"
+    FAULT = "FAULT"
+
+
+class EntryCaptureReview:
+    """Synthetic review of entry capture, not an Offboard controller.
+
+    Only the supplied follower pose at the first observed Offboard feedback
+    is recorded. The prestream annotation is hypothetical, not evidence
+    that a real setpoint stream exists. No timestamps, transport, actual
+    mode changes, command authority, or runtime loss handling are provided.
+    """
+
+    def __init__(self, plan, localization, registry):
+        if not isinstance(plan, MixedReviewPlan):
+            raise ValueError("Expected mixed review plan")
+        plan.validate_references(localization, registry)
+        self._plan = plan
+        self._phase = EntryReviewPhase.WAIT_POSITION
+        self._entry = None
+        self._reason = None
+
+    @property
+    def phase(self):
+        return self._phase
+
+    @property
+    def entry(self):
+        """Historical display-only entry pose, retained after termination."""
+        return self._entry
+
+    @property
+    def reason(self):
+        return self._reason
+
+    @property
+    def terminal(self):
+        return self._phase in (EntryReviewPhase.STOPPED, EntryReviewPhase.FAULT)
+
+    def _end(self, phase, reason):
+        if not self.terminal:
+            self._phase = phase
+            self._reason = reason
+        return self._phase
+
+    def stop(self):
+        return self._end(EntryReviewPhase.STOPPED, "OPERATOR_STOP")
+
+    def mark_mock_prestream_ready(self):
+        if self._phase is not EntryReviewPhase.WAIT_PRESTREAM_REVIEW:
+            raise ValueError("No Position observation awaiting synthetic prestream")
+        self._phase = EntryReviewPhase.WAIT_OFFBOARD
+        return self._phase
+
+    def observe(self, follower, feedback):
+        if self.terminal:
+            return self._phase
+        if (not isinstance(feedback, FlightFeedback)
+                or feedback.heartbeat_fresh is not True
+                or feedback.landed_state_fresh is not True
+                or feedback.armed is not True
+                or feedback.airborne is not True
+                or type(feedback.offboard) is not bool
+                or type(feedback.main_mode) is not int
+                or feedback.offboard != (feedback.main_mode == 6)):
+            return self._end(EntryReviewPhase.FAULT, "MOCK_FEEDBACK_INVALID")
+        if (not isinstance(follower, IllustrativePose)
+                or (follower.vehicle_id, follower.frame_id) !=
+                   (self._plan.follower_vehicle_id, self._plan.frame_id)):
+            return self._end(EntryReviewPhase.FAULT, "MOCK_ENTRY_REFERENCE_INVALID")
+
+        if self._phase is EntryReviewPhase.CAPTURED:
+            if not feedback.offboard:
+                return self._end(EntryReviewPhase.STOPPED, "MODE_EXIT")
+            return self._phase
+
+        if feedback.offboard:
+            if self._phase is not EntryReviewPhase.WAIT_OFFBOARD:
+                return self._end(EntryReviewPhase.FAULT, "UNEXPECTED_OFFBOARD")
+            self._entry = follower
+            self._phase = EntryReviewPhase.CAPTURED
+        elif feedback.main_mode != 3:
+            return self._end(EntryReviewPhase.FAULT, "INITIAL_POSITION_REQUIRED")
+        elif self._phase is EntryReviewPhase.WAIT_POSITION:
+            self._phase = EntryReviewPhase.WAIT_PRESTREAM_REVIEW
+        return self._phase
