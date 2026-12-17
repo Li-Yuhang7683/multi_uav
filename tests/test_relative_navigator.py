@@ -5,7 +5,7 @@ from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import patch
 from controller.flight_feedback import FlightFeedback
-from controller.relative_navigator import RelativeNavigator,RelativeLimits
+from controller.relative_navigator import RelativeNavigator,RelativeLimits,POINT_STEP_M
 from controller.offboard_state_machine import OffboardPhase
 from formation.relative_preview import IllustrativePose
 from formation.relative_task import MixedReviewPlan,HorizontalOffset,RelativeWaypoint
@@ -126,7 +126,7 @@ class RelativeNavigatorTests(unittest.TestCase):
         for stage in ("ALIGN_YAW","ASCEND","TRANSIT","DESCEND","P1"):
             self.tick(next_requested=True)
             self.reach(stage)
-        # Finish any remaining slew inside the arrival tolerance.
+        # Finish the remaining short points to the stationary destination.
         for _ in range(10):
             self.tick()
         self.assertEqual(self.nav.streamer.period_ns,50_000_000)
@@ -146,6 +146,8 @@ class RelativeNavigatorTests(unittest.TestCase):
                 self.assertEqual(sent,i%10==0)
                 if sent:
                     self.assertAlmostEqual(self.nav.target.x,start_target.x+.5*(now-start)/1e9)
+                    self.assertLessEqual(math.dist(self.follower.position_m.as_tuple(),
+                                                  self.nav.navigation_point.as_tuple()),POINT_STEP_M+1e-9)
                     self.assertAlmostEqual(math.dist(previous.as_tuple(),self.nav.reference.as_tuple()),.025)
                     previous=self.nav.reference
                 else:
@@ -169,6 +171,54 @@ class RelativeNavigatorTests(unittest.TestCase):
         self.assertTrue(self.tick())
         self.assertEqual(len(self.records),count+1)
         self.assertEqual(self.nav.sequence.active_stage,"ALIGN_YAW")
+
+
+    def test_short_point_latches_until_measured_arrival_then_uses_latest_poses(self):
+        self.enter()
+        for stage in ("ALIGN_YAW","ASCEND","TRANSIT","DESCEND","P1"):
+            self.tick(next_requested=True)
+            self.reach(stage)
+        for _ in range(12):
+            self.tick()
+        # Start a moving-relative hold with the follower at the old destination.
+        old_position=self.follower.position_m
+        self.leader=replace(self.leader,position_m=Vector3(.5,0,1))
+        self.tick(follow=False)
+        first=self.nav.navigation_point
+        generation=self.nav.point_generation
+        self.assertAlmostEqual(math.dist(old_position.as_tuple(),first.as_tuple()),.05)
+        self.assertAlmostEqual(first.x,old_position.x+.05)
+        count=len(self.records)
+        # The actual aircraft has not moved, even if the sent reference reached B.
+        for i in range(1,11):
+            self.leader=replace(self.leader,position_m=Vector3(.5,i*.03,1))
+            self.tick(follow=False)
+            self.assertEqual(self.nav.navigation_point,first)
+            self.assertEqual(self.nav.point_generation,generation)
+            self.assertEqual(self.nav.reference,first)
+            self.assertEqual(self.follower.position_m,old_position)
+        self.assertEqual(len(self.records)-count,10)
+        # Use a measured position within tolerance but not exactly the old B.
+        actual=Vector3(first.x-.01,first.y+.005,first.z)
+        self.follower=replace(self.follower,position_m=actual)
+        self.leader=replace(self.leader,position_m=Vector3(.5,.5,1.1),yaw_rad=.2)
+        self.tick(follow=False)
+        second=self.nav.navigation_point
+        self.assertEqual(self.nav.point_generation,generation+1)
+        self.assertAlmostEqual(math.dist(actual.as_tuple(),second.as_tuple()),.05)
+        expected=RelativeNavigator._next_point(actual,self.nav.target)
+        for a,b in zip(second.as_tuple(),expected.as_tuple()):
+            self.assertAlmostEqual(a,b)
+        self.assertNotEqual(second,first)
+        self.assertFalse(self.nav.within)
+        self.assertIs(self.nav.sequence.status,MixedReviewStatus.FINAL_HOLD)
+
+    def test_short_point_clamps_to_near_destination_and_handles_zero_distance(self):
+        actual=Vector3(1,2,3)
+        nearby=Vector3(1.01,2.02,3)
+        self.assertEqual(RelativeNavigator._next_point(actual,nearby),nearby)
+        self.assertEqual(RelativeNavigator._next_point(actual,actual),actual)
+        self.assertLess(self.nav.point_tolerance_m,POINT_STEP_M)
 
 
 if __name__=="__main__":

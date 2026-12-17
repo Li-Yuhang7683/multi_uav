@@ -17,7 +17,7 @@ from pymavlink.dialects.v20 import common as mav
 from communication.fleet_manager import FleetManager
 from controller.flight_feedback import read_flight_feedback
 from controller.hover_readiness import HoverReadiness
-from controller.relative_navigator import RelativeNavigator, RelativeLimits, TARGET_UPDATE_HZ
+from controller.relative_navigator import RelativeNavigator, RelativeLimits, TARGET_UPDATE_HZ, POINT_STEP_M
 from formation.relative_preview import IllustrativePose
 from formation.relative_task import MixedReviewPlan, HorizontalOffset, RelativeWaypoint
 from safety.safety_monitor import SafetyMonitor
@@ -193,7 +193,10 @@ def execute_session(fleet, world, plan, guard, verified, args, limits):
                 last_phase = nav.fsm.phase
             if now>=next_report:
                 print("Stage:",nav.sequence.active_stage,"Next:",nav.sequence.next_stage,
-                      "Within:",nav.within,"Target:",nav.target,
+                      "Within:",nav.within,"Destination:",nav.target,
+                      "Point:",nav.navigation_point,"PointCount:",nav.point_generation,
+                      "PointErrorM:",round(math.dist(follower.position_m.as_tuple(),
+                                                  nav.navigation_point.as_tuple()),3),
                       "Sent:",nav.streamer.sent_count,
                       "MaxSendGapMs:",round(nav.streamer.get_statistics()["max_gap_ms"],3),
                       flush=True)
@@ -220,7 +223,8 @@ def main(argv=None):
         if world.world_frame!="WORLD_FLU" or any(not world.has_calibration(n) for n in fleet.vehicle_names):
             raise RuntimeError("Both calibrated WORLD_FLU transforms required")
         print("Mission: RELATIVE_MULTI_TARGET")
-        print(f"Target update / setpoint stream: {TARGET_UPDATE_HZ:g} Hz nominal (50 ms)")
+        print(f"Pose sampling / setpoint stream: {TARGET_UPDATE_HZ:g} Hz nominal (50 ms)")
+        print(f"Short waypoint: {POINT_STEP_M*100:g} cm; replan only on measured arrival")
         print("Leader:",plan.leader_vehicle_id,"Follower:",plan.follower_vehicle_id)
         for name in fleet.vehicle_names:
             client = fleet.get_client(name)
