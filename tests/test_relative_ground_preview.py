@@ -251,5 +251,33 @@ class ContinuousGroundTests(unittest.TestCase):
                 ContinuousGroundObservation(duration)
 
 
+    def test_observation_failure_identifies_vehicle_and_failed_sample(self):
+        for state, name in ((self.a,"a"),(self.b,"b")):
+            with self.subTest(name=name):
+                self.refresh(NOW)
+                obs = ContinuousGroundObservation(1)
+                self.sample(obs,NOW)
+                now = NOW+101_000_000
+                self.refresh(now)
+                state.attitude = replace(
+                    state.attitude,
+                    euler_timestamp=DataTimestamp(receive_time_ns=NOW,time_boot_ms=42),
+                    quaternion_timestamp=DataTimestamp(receive_time_ns=now,time_boot_ms=143))
+                with self.assertRaisesRegex(RuntimeError,f"{name}: YAW_STALE"):
+                    self.sample(obs,now)
+                detail = obs.summary()["failure_detail"]
+                self.assertEqual(detail["reason"],f"{name}: YAW_STALE")
+                self.assertEqual(detail["elapsed_at_failure_s"],.101)
+                self.assertEqual(detail["feedback"][name]["streams"]["ATTITUDE"]["age_ms"],101.0)
+                self.assertEqual(detail["feedback"][name]["streams"]["ATTITUDE"]["time_boot_ms"],42)
+                self.assertEqual(detail["feedback"][name]["streams"]["ATTITUDE_QUATERNION"]["age_ms"],0.0)
+                self.assertEqual(obs.summary()["checks"],1)
+                self.assertTrue(obs.failed)
+                self.assertFalse(obs.complete)
+                self.assertEqual(obs.max_age_ms,[0.0]*4)
+                with self.assertRaisesRegex(RuntimeError,"OBSERVATION_TERMINAL"):
+                    self.sample(obs,now)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

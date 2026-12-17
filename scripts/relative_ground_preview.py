@@ -62,7 +62,10 @@ def pair_snapshot(world, registry, leader, follower, now_ns):
         if not world.is_active(name):
             raise RuntimeError(name+": TRANSFORM_INACTIVE")
         state = world.get_state(name)
-        poses.append(snapshot(state,registry.get(name),world.transforms[name],now_ns))
+        try:
+            poses.append(snapshot(state,registry.get(name),world.transforms[name],now_ns))
+        except (RuntimeError, ValueError) as exc:
+            raise type(exc)(f"{name}: {exc}") from exc
         stamps.extend((state.world.timestamp.receive_time_ns,state.attitude.euler_timestamp.receive_time_ns))
     if max(stamps)-min(stamps) > PAIR_SKEW_MS*1e6:
         raise RuntimeError("PAIR_RX_SKEW")
@@ -92,6 +95,7 @@ class ContinuousGroundObservation:
         self.max_check_gap_ms = 0.0
         self.failed = False
         self.complete = False
+        self.failure_detail = None
 
     def sample(self, world, registry, leader, follower, now_ns):
         if self.failed or self.complete:
@@ -133,8 +137,17 @@ class ContinuousGroundObservation:
                     raise RuntimeError("OBSERVATION_STREAM_NOT_UPDATED")
                 self.complete = True
             return poses
-        except (RuntimeError, ValueError):
+        except (RuntimeError, ValueError) as exc:
             self.failed = True
+            self.failure_detail = {
+                "reason": str(exc),
+                "failed_check_ns": now_ns,
+                "elapsed_at_failure_s": (
+                    (now_ns-self.start_ns)/1e9
+                    if type(now_ns) is int and self.start_ns is not None
+                    and now_ns >= self.start_ns else None),
+                "feedback": failure_feedback(world, leader, follower, now_ns),
+            }
             raise
 
     def summary(self):
@@ -147,7 +160,35 @@ class ContinuousGroundObservation:
                                          "follower_position","follower_yaw"),self.max_age_ms)),
             max_pair_receive_skew_ms=self.max_skew_ms,
             max_check_gap_ms=self.max_check_gap_ms,
-            complete=self.complete, failed=self.failed)
+            complete=self.complete, failed=self.failed,
+            failure_detail=self.failure_detail)
+
+
+def failure_feedback(world, leader, follower, now_ns):
+    """Read-only failure evidence, never used to accept or replace feedback."""
+    result = {}
+    for name in (leader, follower):
+        state = world.get_state(name)
+        streams = {}
+        for label, ts in (
+            ("LOCAL_POSITION_NED", state.local.timestamp),
+            ("WORLD_POSITION", state.world.timestamp),
+            ("ATTITUDE", state.attitude.euler_timestamp),
+            ("ATTITUDE_QUATERNION", state.attitude.quaternion_timestamp),
+        ):
+            stamp = ts.receive_time_ns
+            streams[label] = {
+                "receive_time_ns": stamp,
+                "age_ms": ((now_ns-stamp)/1e6
+                           if type(now_ns) is int and type(stamp) is int else None),
+                "time_boot_ms": ts.time_boot_ms,
+            }
+        result[name] = {
+            "streams": streams,
+            "transform_active": world.is_active(name),
+            "reset": state.reset.odometry_reset_counter,
+        }
+    return result
 
 
 def report(leader, follower, registry, world, now_ns, task=None, catalog=None):
