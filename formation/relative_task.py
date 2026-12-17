@@ -58,3 +58,45 @@ class RelativeTask:
             raise ValueError("Expected localization catalog and vehicle registry")
         for vehicle_id in (self.leader_vehicle_id,self.follower_vehicle_id):
             localization.resolve(registry,vehicle_id=vehicle_id,frame_id=self.frame_id)
+
+
+@dataclass(frozen=True)
+class RelativeWaypoint:
+    """Display-only point in leader-heading FLU, not a displacement from the last point.
+
+    Z is relative to leader height, not AGL. No implied path or clearance.
+    """
+    forward_m: float
+    left_m: float
+    up_m: float
+    relative_yaw_deg: float
+
+    def __post_init__(self):
+        if not all(finite_number(v) for v in (
+            self.forward_m, self.left_m, self.up_m, self.relative_yaw_deg
+        )):
+            raise ValueError("Invalid relative waypoint number")
+        if not -180 <= self.relative_yaw_deg <= 180:
+            raise ValueError("Relative yaw outside declared range")
+
+
+@dataclass(frozen=True)
+class RelativeWaypointTask:
+    """Ordered static waypoint declarations; no execution authority."""
+    leader_vehicle_id: str
+    follower_vehicle_id: str
+    frame_id: str
+    waypoints: tuple[RelativeWaypoint, ...]
+
+    def __post_init__(self):
+        for label in ("leader_vehicle_id", "follower_vehicle_id", "frame_id"):
+            identifier(getattr(self, label), label)
+        if self.leader_vehicle_id == self.follower_vehicle_id:
+            raise ValueError("Distinct aircraft required")
+        if (not isinstance(self.waypoints, tuple) or not self.waypoints
+                or not all(isinstance(p, RelativeWaypoint) for p in self.waypoints)):
+            raise ValueError("Expected nonempty immutable relative waypoint tuple")
+
+    def validate_references(self, localization, registry):
+        """Check declarations only, reusing the legacy reference contract."""
+        RelativeTask.validate_references(self, localization, registry)

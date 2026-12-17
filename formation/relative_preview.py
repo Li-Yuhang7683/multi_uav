@@ -8,7 +8,7 @@ import math
 from localization.models import finite_number, identifier
 from state.vehicle_state import Vector3
 from state.yaw_state import wrap_angle
-from .relative_task import RelativeTask
+from .relative_task import RelativeTask, RelativeWaypointTask
 from .relative_sequence import Stage
 
 
@@ -89,3 +89,30 @@ def illustrate(task, leader, follower, localization, registry):
     return tuple(StageIllustration(stage,p,
         follower.position_m if stage is Stage.ALIGN_YAW else leader.to_world(p),yaw)
         for stage,p in points)
+
+
+@dataclass(frozen=True)
+class WaypointIllustration:
+    index: int
+    relative_position_m: Vector3
+    world_position_m: Vector3
+    world_yaw_rad: float
+
+
+def illustrate_waypoints(task, leader, follower, localization, registry):
+    """Static endpoints against one frozen leader pose; no path or clearance review."""
+    if not isinstance(task, RelativeWaypointTask):
+        raise ValueError("Expected relative waypoint task")
+    task.validate_references(localization, registry)
+    for pose, vehicle_id in ((leader, task.leader_vehicle_id),
+                             (follower, task.follower_vehicle_id)):
+        if (not isinstance(pose, IllustrativePose) or pose.vehicle_id != vehicle_id
+                or pose.frame_id != task.frame_id):
+            raise ValueError("Illustration identity/frame mismatch")
+    result = []
+    for index, point in enumerate(task.waypoints, start=1):
+        relative = Vector3(point.forward_m, point.left_m, point.up_m)
+        result.append(WaypointIllustration(
+            index, relative, leader.to_world(relative),
+            wrap_angle(leader.yaw_rad + math.radians(point.relative_yaw_deg))))
+    return tuple(result)

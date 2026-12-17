@@ -7,9 +7,9 @@ from state.vehicle_state import Vector3
 from localization.models import MissionFrame, LocalizationAssignment
 from localization.configuration import LocalizationCatalog
 from vehicles.profiles import VehicleProfile, VehicleRegistry
-from formation.relative_task import RelativeTask, HorizontalOffset
+from formation.relative_task import RelativeTask, HorizontalOffset, RelativeWaypoint, RelativeWaypointTask
 from formation.relative_sequence import STAGES
-from formation.relative_preview import IllustrativePose, illustrate
+from formation.relative_preview import IllustrativePose, illustrate, illustrate_waypoints
 
 
 class RelativePreviewTests(unittest.TestCase):
@@ -85,6 +85,69 @@ class RelativePreviewTests(unittest.TestCase):
         pose = replace(self.leader,position_m=Vector3(1e308,0,0),yaw_rad=0)
         with self.assertRaises(ValueError):
             pose.to_world(Vector3(1e308,0,0))
+
+
+    def waypoint_task(self, points):
+        return RelativeWaypointTask("id-1", "id-2", "site", tuple(points))
+
+    def test_waypoint_list_count_and_order(self):
+        points = (RelativeWaypoint(1, 2, 3, 0),
+                  RelativeWaypoint(-2, 4, -1, 15),
+                  RelativeWaypoint(0, 0, 0, -120),
+                  RelativeWaypoint(3, -1, 2, 180),
+                  RelativeWaypoint(1, 2, 3, 0),
+                  RelativeWaypoint(1, 2, 3, 10))
+        for count in (1, 2, 6):
+            task = self.waypoint_task(points[:count])
+            result = illustrate_waypoints(task, self.leader, self.follower,
+                                         self.catalog, self.registry)
+            self.assertEqual(len(result), count)
+            self.assertEqual(tuple(p.index for p in result), tuple(range(1, count+1)))
+            for p, declared in zip(result, points):
+                self.assert_vector(p.relative_position_m,
+                                   (declared.forward_m, declared.left_m, declared.up_m))
+
+    def test_waypoints_share_leader_reference_and_independent_height(self):
+        points = (RelativeWaypoint(1, 2, 3, 0),
+                  RelativeWaypoint(-2, 4, -1, 15),
+                  RelativeWaypoint(0, 0, 0, -120))
+        task = self.waypoint_task(points)
+        result = illustrate_waypoints(task, self.leader, self.follower,
+                                     self.catalog, self.registry)
+        for p, xyz, yaw in zip(result, ((8,21,33),(6,18,29),(10,20,30)),
+                               (90,105,-30)):
+            self.assert_vector(p.world_position_m, xyz)
+            self.assertAlmostEqual(math.degrees(p.world_yaw_rad), yaw)
+        other = replace(self.follower, position_m=Vector3(-1,-2,-3))
+        self.assertEqual(result, illustrate_waypoints(
+            task, self.leader, other, self.catalog, self.registry))
+
+    def test_waypoint_validation(self):
+        p = RelativeWaypoint(1, 2, 0, 0)
+        for bad in ((), [p], (object(),)):
+            with self.assertRaises(ValueError):
+                RelativeWaypointTask("id-1","id-2","site",bad)
+        for args in ((True,0,0,0),(0,0,float("nan"),0),(0,float("inf"),0,0),
+                     (0,0,0,181),(0,0,0,-181)):
+            with self.assertRaises(ValueError):
+                RelativeWaypoint(*args)
+        with self.assertRaises(ValueError):
+            RelativeWaypointTask("id-1","id-1","site",(p,))
+
+    def test_waypoint_roles_frame_and_heading_wrap(self):
+        task = self.waypoint_task((RelativeWaypoint(1,0,0,20),))
+        leader = replace(self.leader, yaw_rad=math.radians(170))
+        result = illustrate_waypoints(task, leader, self.follower,
+                                     self.catalog, self.registry)
+        self.assertAlmostEqual(math.degrees(result[0].world_yaw_rad), -170)
+        for bad in (replace(self.follower, frame_id="other"),
+                    replace(self.follower, vehicle_id="id-1")):
+            with self.assertRaises(ValueError):
+                illustrate_waypoints(task, leader, bad, self.catalog, self.registry)
+        swapped = replace(task, leader_vehicle_id="id-2", follower_vehicle_id="id-1")
+        result = illustrate_waypoints(swapped, self.follower, self.leader,
+                                     self.catalog, self.registry)
+        self.assert_vector(result[0].world_position_m, (13,24,29))
 
 
 if __name__ == "__main__":
