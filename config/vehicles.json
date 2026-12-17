@@ -1,5 +1,5 @@
 {
-    "ground_ip": "192.168.31.23",
+    "ground_ip": "192.168.31.66",
     "source_system_id": 245,
     "source_component_id": 190,
     "heartbeat_rate_hz": 10,
