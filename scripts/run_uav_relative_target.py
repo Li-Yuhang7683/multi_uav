@@ -1,0 +1,238 @@
+"""Dual-aircraft relative navigation entry; real TX locked pending integration review.
+
+Default mode validates the plan and constructs the real components without
+opening sockets. The same runtime path is available for future reviewed
+execution; no new flight parameters or verification flags are assumed.
+"""
+import argparse
+import json
+import math
+import select
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+from pymavlink.dialects.v20 import common as mav
+from communication.fleet_manager import FleetManager
+from controller.flight_feedback import read_flight_feedback
+from controller.hover_readiness import HoverReadiness
+from controller.relative_navigator import RelativeNavigator, RelativeLimits
+from formation.relative_preview import IllustrativePose
+from formation.relative_task import MixedReviewPlan, HorizontalOffset, RelativeWaypoint
+from safety.safety_monitor import SafetyMonitor
+from safety.target_guard import TargetGuard
+from scripts.run_body_4 import load_flight_bounds, evaluate_flight_authorization
+from scripts.run_uav_target import HANDOVER_VERIFIED, RESET_INTERLOCK_TESTED
+from state.state_manager import StateManager
+from state.world_state_manager import WorldStateManager
+from state.yaw_state import read_yaw_feedback
+
+# Single-aircraft handover verification does not validate this new session.
+RELATIVE_EXECUTION_VERIFIED = False
+
+
+def parse_args(argv=None):
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--leader", required=True)
+    p.add_argument("--follower", required=True)
+    p.add_argument("--upper-height", required=True, type=float)
+    p.add_argument("--first-xy", required=True, type=float, nargs=2, metavar=("FORWARD","LEFT"))
+    p.add_argument("--lower-height", required=True, type=float)
+    p.add_argument("--yaw-deg", type=float, default=0.0, help="Initial relative yaw")
+    p.add_argument("--waypoint", action="append", type=float, nargs=4, default=[],
+                   metavar=("FORWARD","LEFT","UP","YAW"))
+    p.add_argument("--speed", type=float, help="Reference slew limit in m/s")
+    p.add_argument("--yaw-rate", type=float, help="Reference yaw slew limit in deg/s")
+    p.add_argument("--tolerance", type=float, nargs=3, metavar=("XY_M","Z_M","YAW_DEG"))
+    p.add_argument("--feedback-age-ms", type=float)
+    p.add_argument("--heading-confirmed", action="store_true")
+    p.add_argument("--execute", action="store_true")
+    return p.parse_args(argv)
+
+
+def make_plan(args):
+    return MixedReviewPlan(args.leader,args.follower,"WORLD_FLU",args.yaw_deg,
+        args.upper_height,HorizontalOffset(*args.first_xy),args.lower_height,
+        tuple(RelativeWaypoint(*p) for p in args.waypoint))
+
+
+def make_pair_config(path, plan, *, source_path="config/vehicles.json"):
+    config = json.loads(Path(source_path).read_text(encoding="utf-8"))
+    names = (plan.leader_vehicle_id,plan.follower_vehicle_id)
+    selected = [v for v in config["vehicles"] if v["name"] in names]
+    if (len(selected)!=2 or {v["name"] for v in selected}!=set(names)
+            or any(v["enabled"] is not True for v in selected)):
+        raise ValueError("Select two distinct enabled aircraft")
+    config["vehicles"] = selected
+    path.write_text(json.dumps(config),encoding="utf-8")
+    return config
+
+
+def read_pair(world, fleet, plan, monitor, now_ns, age_ms):
+    """Independent latest samples; no cross-aircraft timestamp barrier."""
+    result = []
+    for name in (plan.leader_vehicle_id,plan.follower_vehicle_id):
+        state = world.get_state(name)
+        client = fleet.get_client(name)
+        if (state.name,state.sys_id,state.comp_id)!=(name,client.target_system_id,client.target_component_id):
+            raise RuntimeError(name+": IDENTITY_MISMATCH")
+        if not world.is_active(name):
+            raise RuntimeError(name+": TRANSFORM_INACTIVE")
+        check = monitor.check_state(state,now_ns)
+        if not check.ready:
+            raise RuntimeError(name+": "+"|".join(check.reasons))
+        if not state.world.timestamp.is_fresh(age_ms,now_ns):
+            raise RuntimeError(name+": POSITION_STALE")
+        yaw = read_yaw_feedback(state,world.transforms[name],now_ns=now_ns,timeout_ms=age_ms)
+        feedback = read_flight_feedback(state,now_ns)
+        result.append((IllustrativePose(name,plan.frame_id,state.world.position,yaw.world_yaw_rad),
+                       state,feedback,check))
+    return tuple(result)
+
+
+def prepare_pair(world, fleet, plan, monitor, age_ms):
+    requested,activated = set(),set()
+    deadline = time.monotonic()+20
+    last_error = "Waiting for pair"
+    while time.monotonic()<deadline:
+        world.update_many(fleet.poll(timeout=.005))
+        now = time.monotonic_ns()
+        for name in fleet.vehicle_names:
+            state = world.get_state(name)
+            fb = read_flight_feedback(state,now)
+            if fb.armed is True or fb.offboard is True:
+                raise RuntimeError("Start preparation with both aircraft disarmed")
+            if not (fb.heartbeat_fresh and fb.landed_state_fresh
+                    and fb.armed is False and fb.airborne is False and fb.offboard is False):
+                continue
+            if name not in requested:
+                client = fleet.get_client(name)
+                for msg,rate in ((mav.MAVLINK_MSG_ID_ESTIMATOR_STATUS,5),
+                                 (mav.MAVLINK_MSG_ID_ODOMETRY,20),
+                                 (mav.MAVLINK_MSG_ID_EXTENDED_SYS_STATE,5)):
+                    if not client.set_message_interval(msg,rate):
+                        raise RuntimeError(name+": interval request failed")
+                requested.add(name)
+            if name not in activated:
+                try:
+                    world.activate(name,now_ns=now)
+                    activated.add(name)
+                except RuntimeError as exc:
+                    last_error = str(exc)
+            elif not world.is_active(name):
+                raise RuntimeError(name+": transform invalidated")
+        if len(activated)==2:
+            try:
+                return read_pair(world,fleet,plan,monitor,now,age_ms)
+            except (RuntimeError,ValueError) as exc:
+                last_error = str(exc)
+    raise RuntimeError("Pair preparation timeout: "+last_error)
+
+
+def execute_session(fleet, world, plan, guard, verified, args, limits):
+    if not RELATIVE_EXECUTION_VERIFIED:
+        raise RuntimeError("Relative flight transmission locked pending integration review")
+    if not (args.heading_confirmed and verified is True and sys.stdin.isatty()
+            and all(HANDOVER_VERIFIED.get(n) is True for n in fleet.vehicle_names)):
+        raise RuntimeError("Original flight authorization requirements not met")
+    monitor = SafetyMonitor()
+    hover = HoverReadiness()
+    client = fleet.get_client(plan.follower_vehicle_id)
+    nav = RelativeNavigator(plan,world.transforms[plan.follower_vehicle_id],guard,
+                            client.send_local_position_target,limits)
+    fleet.open()
+    try:
+        prepare_pair(world,fleet,plan,monitor,args.feedback_age_ms)
+        print("[ACTION] Manually establish Position hover on both aircraft")
+        deadline = time.monotonic()+60
+        while time.monotonic()<deadline:
+            world.update_many(fleet.poll(timeout=.005))
+            now = time.monotonic_ns()
+            (leader,ls,lf,lc),(follower,fs,ff,fc) = read_pair(
+                world,fleet,plan,monitor,now,args.feedback_age_ms)
+            if not (lf.heartbeat_fresh and lf.landed_state_fresh and lf.main_mode==3
+                    and lf.offboard is False and ff.main_mode==3 and ff.offboard is False):
+                raise RuntimeError("Both aircraft must stay in Position before entry")
+            if (lf.armed is True and lf.airborne is True
+                    and hover.update(fs,ff,fc,guard.check_target(fs.world.position),now_ns=now)):
+                auth = evaluate_flight_authorization(fs,ff,fc,guard.check_target(fs.world.position),
+                    verified,heading_confirmed=args.heading_confirmed,manual_authorized=args.execute,
+                    reset_monitor_verified=RESET_INTERLOCK_TESTED,
+                    handover_verified=HANDOVER_VERIFIED[plan.follower_vehicle_id],stable_hover=True)
+                nav.start(leader,follower,ff,auth,now_ns=now)
+                break
+        else:
+            raise RuntimeError("Position hover timeout")
+        last_phase = None
+        next_report = 0
+        while not nav.terminated:
+            world.update_many(fleet.poll(timeout=.005))
+            now = time.monotonic_ns()
+            (leader,ls,lf,lc),(follower,fs,ff,fc) = read_pair(
+                world,fleet,plan,monitor,now,args.feedback_age_ms)
+            if not (lf.heartbeat_fresh and lf.landed_state_fresh and lf.armed is True
+                    and lf.airborne is True and lf.main_mode==3 and lf.offboard is False):
+                raise RuntimeError("Leader Position feedback lost")
+            command = None
+            if select.select([sys.stdin],[],[],0)[0]:
+                command = sys.stdin.readline().strip().lower()
+                if command in ("stop",""):
+                    nav.stop("OPERATOR_STOP",now_ns=now)
+                    break
+            nav.update(leader,follower,ff,now_ns=now,next_requested=command=="next")
+            if nav.fsm.phase != last_phase:
+                print("[PHASE]",nav.fsm.phase.value)
+                if nav.fsm.phase.value=="WAIT_OFFBOARD":
+                    print("[ACTION] Manually switch follower to Offboard")
+                if nav.entry is not None and last_phase is not None:
+                    print("[ACTION] 'next' confirms the next stage when target is reached")
+                last_phase = nav.fsm.phase
+            if now>=next_report:
+                print("Stage:",nav.sequence.active_stage,"Next:",nav.sequence.next_stage,
+                      "Within:",nav.within,"Target:",nav.target,flush=True)
+                next_report = now+1_000_000_000
+        print("Session result:",nav.reason)
+    finally:
+        nav.stop()
+        fleet.close()
+        print("[STOP] Position transmission stopped; use RC takeover / native failsafe")
+
+
+def main(argv=None):
+    args = parse_args(argv)
+    plan = make_plan(args)
+    if args.execute and not RELATIVE_EXECUTION_VERIFIED:
+        raise RuntimeError("Relative flight transmission locked pending integration review")
+    bounds,verified = load_flight_bounds()
+    guard = TargetGuard(bounds)
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp)/"vehicles.json"
+        make_pair_config(path,plan)
+        fleet = FleetManager(str(path))
+        world = WorldStateManager(StateManager(fleet),"config/transforms.json")
+        if world.world_frame!="WORLD_FLU" or any(not world.has_calibration(n) for n in fleet.vehicle_names):
+            raise RuntimeError("Both calibrated WORLD_FLU transforms required")
+        print("Mission: RELATIVE_MULTI_TARGET")
+        print("Leader:",plan.leader_vehicle_id,"Follower:",plan.follower_vehicle_id)
+        for name in fleet.vehicle_names:
+            client = fleet.get_client(name)
+            print(name,client.local_address,"->",client.remote_address)
+        print("Plan:",plan)
+        print("Stages: ALIGN_YAW ASCEND TRANSIT DESCEND",
+              *("P"+str(i+1) for i in range(len(plan.waypoints))))
+        if not args.execute:
+            print("[PASS] Relative mission configuration loaded; no UDP opened")
+            print("[LOCKED] Real relative execution pending integration review")
+            return
+        if (args.speed is None or args.yaw_rate is None or args.tolerance is None
+                or args.feedback_age_ms is None or not math.isfinite(args.feedback_age_ms)
+                or args.feedback_age_ms<=0):
+            raise ValueError("Explicit reference limits and feedback age required")
+        xy,z,yaw=args.tolerance
+        limits=RelativeLimits(args.speed,math.radians(args.yaw_rate),xy,z,math.radians(yaw))
+        execute_session(fleet,world,plan,guard,verified,args,limits)
+
+
+if __name__ == "__main__":
+    main()
