@@ -105,7 +105,7 @@ class RelativePreviewTests(unittest.TestCase):
             self.assertEqual(tuple(p.index for p in result), tuple(range(1, count+1)))
             for p, declared in zip(result, points):
                 self.assert_vector(p.relative_position_m,
-                                   (declared.forward_m, declared.left_m, declared.up_m))
+                                   Vector3(declared.forward_m, declared.left_m, declared.up_m))
 
     def test_waypoints_share_leader_reference_and_independent_height(self):
         points = (RelativeWaypoint(1, 2, 3, 0),
@@ -116,7 +116,7 @@ class RelativePreviewTests(unittest.TestCase):
                                      self.catalog, self.registry)
         for p, xyz, yaw in zip(result, ((8,21,33),(6,18,29),(10,20,30)),
                                (90,105,-30)):
-            self.assert_vector(p.world_position_m, xyz)
+            self.assert_vector(p.world_position_m, Vector3(*xyz))
             self.assertAlmostEqual(math.degrees(p.world_yaw_rad), yaw)
         other = replace(self.follower, position_m=Vector3(-1,-2,-3))
         self.assertEqual(result, illustrate_waypoints(
@@ -147,7 +147,7 @@ class RelativePreviewTests(unittest.TestCase):
         swapped = replace(task, leader_vehicle_id="id-2", follower_vehicle_id="id-1")
         result = illustrate_waypoints(swapped, self.follower, self.leader,
                                      self.catalog, self.registry)
-        self.assert_vector(result[0].world_position_m, (13,24,29))
+        self.assert_vector(result[0].world_position_m, Vector3(13,24,29))
 
 
 if __name__ == "__main__":
