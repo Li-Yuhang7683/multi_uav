@@ -1,5 +1,6 @@
 """Ground preview checks with synthetic state; no sockets."""
 import unittest
+from dataclasses import replace
 from types import SimpleNamespace
 
 from scripts.relative_ground_preview import validate_pair, snapshot, pair_snapshot, FRAME
@@ -51,18 +52,23 @@ class GroundTests(unittest.TestCase):
             snapshot(state,profile,TRANSFORM,NOW)
 
     def test_ground_and_freshness_gates(self):
-        for change in ("armed","position","yaw","heading"):
-            state,profile = fixture("a",1,ZERO)
-            if change == "armed":
-                state.flight.armed = True
-            elif change == "position":
-                state.world.timestamp = DataTimestamp(receive_time_ns=NOW-101_000_000)
-            elif change == "yaw":
-                state.attitude.euler_timestamp = DataTimestamp(receive_time_ns=NOW-101_000_000)
-            else:
-                state.estimator.heading_valid = False
-            with self.assertRaises(RuntimeError):
-                snapshot(state,profile,TRANSFORM,NOW)
+        for change,reason in (("armed","GROUND_STATE_NOT_CONFIRMED"),
+                              ("position","GROUND_POSITION_STALE"),
+                              ("yaw","YAW_STALE"),
+                              ("heading","HEADING_INVALID")):
+            with self.subTest(change=change):
+                state,profile = fixture("a",1,ZERO)
+                stale = DataTimestamp(receive_time_ns=NOW-101_000_000)
+                if change == "armed":
+                    state.flight = replace(state.flight,armed=True)
+                elif change == "position":
+                    state.world = replace(state.world,timestamp=stale)
+                elif change == "yaw":
+                    state.attitude = replace(state.attitude,euler_timestamp=stale)
+                else:
+                    state.estimator = replace(state.estimator,heading_valid=False)
+                with self.assertRaisesRegex(RuntimeError,reason):
+                    snapshot(state,profile,TRANSFORM,NOW)
 
     def test_pair_swap(self):
         a,pa = fixture("a",1,ZERO)
