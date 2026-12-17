@@ -203,13 +203,18 @@ class MixedReferenceRehearsalTests(unittest.TestCase):
         for value, target in zip(record.world_position_m.as_tuple(), expected):
             self.assertAlmostEqual(value,target,places=10)
 
+    def transit_pose(self, height=33.25):
+        return replace(self.entry,position_m=Vector3(12,24,height))
+
+    def confirm_stage(self, review, stage):
+        if stage == "TRANSIT":
+            return review.confirm(stage,transit_follower=self.transit_pose())
+        return review.confirm(stage)
+
     def advance_prefix(self, review):
         for stage in ("ALIGN_YAW","ASCEND","TRANSIT","DESCEND"):
-            review.confirm(stage)
-            if stage == "ASCEND":
-                review.record_mock_arrival(stage,ascent_world_height_m=33.25)
-            else:
-                review.record_mock_arrival(stage)
+            self.confirm_stage(review,stage)
+            review.record_mock_arrival(stage)
 
     def test_mixed_prefix_uses_fixed_entry_and_explicit_held_height(self):
         review = self.make_review()
@@ -221,13 +226,14 @@ class MixedReferenceRehearsalTests(unittest.TestCase):
         self.assertAlmostEqual(math.degrees(review.preview(self.moved).world_yaw_rad),15)
         review.confirm("ASCEND")
         self.assert_xyz(review.preview(self.leader),(12,24,33))
-        review.record_mock_arrival("ASCEND",ascent_world_height_m=33.25)
+        review.record_mock_arrival("ASCEND")
+        self.assertIsNone(review.held_world_height_m)
         self.assert_xyz(review.preview(self.moved),(12,24,53))
-        review.confirm("TRANSIT")
-        self.assert_xyz(review.preview(self.leader),(8,21,33.25))
+        review.confirm("TRANSIT",transit_follower=self.transit_pose(53.25))
+        self.assert_xyz(review.preview(self.leader),(8,21,53.25))
         review.record_mock_arrival("TRANSIT")
-        self.assert_xyz(review.preview(self.moved),(31,42,33.25))
-        self.assertEqual(review.held_world_height_m,33.25)
+        self.assert_xyz(review.preview(self.moved),(31,42,53.25))
+        self.assertEqual(review.held_world_height_m,53.25)
         review.confirm("DESCEND")
         self.assert_xyz(review.preview(self.leader),(8,21,31))
         review.record_mock_arrival("DESCEND")
@@ -255,22 +261,29 @@ class MixedReferenceRehearsalTests(unittest.TestCase):
 
     def test_invalid_arrival_does_not_change_stage_or_capture(self):
         review = self.make_review()
+        state = review.review
+        with self.assertRaises(ValueError):
+            review.confirm("ALIGN_YAW",transit_follower=self.transit_pose())
+        self.assertIs(review.review,state)
         review.confirm("ALIGN_YAW")
         state = review.review
         with self.assertRaises(ValueError):
-            review.record_mock_arrival("ALIGN_YAW",ascent_world_height_m=33)
+            review.record_mock_arrival("ASCEND")
         self.assertIs(review.review,state)
         review.record_mock_arrival("ALIGN_YAW")
         review.confirm("ASCEND")
+        review.record_mock_arrival("ASCEND")
         state = review.review
-        for bad in (None,True,float("nan"),float("inf")):
+        for bad in (None,True,self.leader,replace(self.entry,frame_id="other")):
             with self.assertRaises(ValueError):
-                review.record_mock_arrival("ASCEND",ascent_world_height_m=bad)
+                review.confirm("TRANSIT",transit_follower=bad)
             self.assertIs(review.review,state)
             self.assertIsNone(review.held_world_height_m)
-        review.record_mock_arrival("ASCEND",ascent_world_height_m=33.25)
+        review.confirm("TRANSIT",transit_follower=self.transit_pose())
+        state = review.review
         with self.assertRaises(ValueError):
-            review.record_mock_arrival("ASCEND",ascent_world_height_m=9)
+            review.confirm("TRANSIT",transit_follower=self.transit_pose(9))
+        self.assertIs(review.review,state)
         self.assertEqual(review.held_world_height_m,33.25)
 
     def test_stop_fault_and_wrong_reference_no_preview(self):
@@ -443,8 +456,8 @@ class MixedReferenceRehearsalTests(unittest.TestCase):
         self.assert_xyz(session.preview(self.moved),(14,26,31))
         session.confirm("ASCEND")
         self.assert_xyz(session.preview(self.leader),(14,26,33))
-        session.record_mock_arrival("ASCEND",ascent_world_height_m=33.25)
-        session.confirm("TRANSIT")
+        session.record_mock_arrival("ASCEND")
+        self.confirm_stage(session,"TRANSIT")
         self.assert_xyz(session.preview(self.moved),(31,42,33.25))
         session.record_mock_arrival("TRANSIT")
         session.confirm("DESCEND")
@@ -469,13 +482,10 @@ class MixedReferenceRehearsalTests(unittest.TestCase):
                 for arrived in (False,True):
                     session = self.captured_session()
                     for stage in ("ALIGN_YAW","ASCEND","TRANSIT","DESCEND","P1","P2"):
-                        session.confirm(stage)
+                        self.confirm_stage(session,stage)
                         if stage == end and not arrived:
                             break
-                        if stage == "ASCEND":
-                            session.record_mock_arrival(stage,ascent_world_height_m=33.25)
-                        else:
-                            session.record_mock_arrival(stage)
+                        session.record_mock_arrival(stage)
                         if stage == end:
                             break
                     if action == "exit":
@@ -597,8 +607,8 @@ class MixedReferenceRehearsalTests(unittest.TestCase):
         self.assertAlmostEqual(result.vertical_error_m,.2)
         session.record_mock_arrival("ALIGN_YAW")
         session.confirm("ASCEND")
-        session.record_mock_arrival("ASCEND",ascent_world_height_m=33.25)
-        session.confirm("TRANSIT")
+        session.record_mock_arrival("ASCEND")
+        self.confirm_stage(session,"TRANSIT")
         follower = replace(self.entry,position_m=Vector3(31,42,33.25),
                            yaw_rad=math.radians(15))
         self.assertTrue(self.inspect_pose_error(session,self.moved,follower).within_tolerance)
@@ -796,14 +806,11 @@ class MixedReferenceRehearsalTests(unittest.TestCase):
             ("P1",self.leader,(21,11,-31),-20),
             ("P2",self.moved,(40,28,-46),120),
         ):
-            stream.confirm(stage)
+            self.confirm_stage(stream,stage)
             now += 50_000_000
             self.assertTrue(stream.tick(leader,self.entry,self.mock_flight(6),now_ns=now))
             self.assert_record(stream,xyz,yaw)
-            if stage=="ASCEND":
-                stream.record_mock_arrival(stage,ascent_world_height_m=33.25)
-            else:
-                stream.record_mock_arrival(stage)
+            stream.record_mock_arrival(stage)
             now += 50_000_000
             self.assertTrue(stream.tick(leader,self.entry,self.mock_flight(6),now_ns=now))
             self.assertEqual(stream.review.active_stage,stage)
@@ -859,6 +866,42 @@ class MixedReferenceRehearsalTests(unittest.TestCase):
         self.assertIsNone(stream.entry)
         self.assertEqual(len(stream.records),count)
         self.assertFalse(stream.statistics()["running"])
+
+
+    def test_stream_transit_height_captured_at_confirmation_after_wait(self):
+        stream,now = self.captured_stream_review()
+        stream.confirm("ALIGN_YAW")
+        now += 50_000_000
+        self.assertTrue(stream.tick(self.leader,self.entry,self.mock_flight(6),now_ns=now))
+        stream.record_mock_arrival("ALIGN_YAW")
+        stream.confirm("ASCEND")
+        now += 50_000_000
+        self.assertTrue(stream.tick(self.leader,self.transit_pose(33),
+                                    self.mock_flight(6),now_ns=now))
+        self.assert_record(stream,(24,13,-30),-15)
+        stream.record_mock_arrival("ASCEND")
+        for leader_z,actual_z in ((30.5,33.4),(32,34.8)):
+            now += 50_000_000
+            leader = replace(self.leader,position_m=Vector3(10,20,leader_z))
+            follower = self.transit_pose(actual_z)
+            self.assertTrue(stream.tick(leader,follower,self.mock_flight(6),now_ns=now))
+            self.assert_record(stream,(24,13,3-(leader_z+3)),-15)
+            self.assertEqual(stream.review.active_stage,"ASCEND")
+        # Capture supplied follower measurement, not commanded Z=35 or earlier Z=33.
+        stream.confirm("TRANSIT",transit_follower=follower)
+        now += 50_000_000
+        self.assertTrue(stream.tick(self.moved,self.transit_pose(35.4),
+                                    self.mock_flight(6),now_ns=now))
+        self.assert_record(stream,(40,30,3-34.8),75)
+        stream.record_mock_arrival("TRANSIT")
+        now += 50_000_000
+        self.assertTrue(stream.tick(self.leader,self.transit_pose(36),
+                                    self.mock_flight(6),now_ns=now))
+        self.assert_record(stream,(19,7,3-34.8),-15)
+        stream.confirm("DESCEND")
+        now += 50_000_000
+        self.assertTrue(stream.tick(self.moved,self.entry,self.mock_flight(6),now_ns=now))
+        self.assert_record(stream,(40,30,-48),75)
 
 
 if __name__ == "__main__":

@@ -107,8 +107,9 @@ class OfflineRehearsal:
 class MixedReferenceRehearsal:
     """In-memory display adapter, not a mission runtime.
 
-    Entry and leader poses are explicit synthetic inputs. Ascent arrival
-    includes a hypothetical world height, not a measured arrival. No timers,
+    Entry, leader and transit-start follower poses are explicit synthetic
+    inputs. The transit height is captured at confirmation, not at the
+    earlier ascent-arrival annotation. No timers,
     transport, mode ownership, control, path checks or readiness determination.
     """
 
@@ -133,19 +134,21 @@ class MixedReferenceRehearsal:
     def held_world_height_m(self):
         return self._held_world_height_m
 
-    def confirm(self, expected_stage):
-        self._review = self._review.confirm(expected_stage)
+    def confirm(self, expected_stage, *, transit_follower=None):
+        next_review = self._review.confirm(expected_stage)
+        if expected_stage == "TRANSIT":
+            if (not isinstance(transit_follower, IllustrativePose)
+                    or (transit_follower.vehicle_id, transit_follower.frame_id) !=
+                       (self._plan.follower_vehicle_id, self._plan.frame_id)):
+                raise ValueError("Explicit synthetic transit-start follower pose required")
+            self._held_world_height_m = transit_follower.position_m.z
+        elif transit_follower is not None:
+            raise ValueError("Unexpected synthetic transit-start pose")
+        self._review = next_review
         return self._review
 
-    def record_mock_arrival(self, expected_stage, *, ascent_world_height_m=None):
-        next_review = self._review.record_mock_arrival(expected_stage)
-        if expected_stage == "ASCEND":
-            if not finite_number(ascent_world_height_m):
-                raise ValueError("Explicit synthetic ascent arrival height required")
-            self._held_world_height_m = ascent_world_height_m
-        elif ascent_world_height_m is not None:
-            raise ValueError("Unexpected synthetic ascent height")
-        self._review = next_review
+    def record_mock_arrival(self, expected_stage):
+        self._review = self._review.record_mock_arrival(expected_stage)
         return self._review
 
     def preview(self, leader):
@@ -357,12 +360,12 @@ class RelativeSessionRehearsal:
             raise ValueError("No active synthetic relative session")
         return self._mission
 
-    def confirm(self, expected_stage):
-        return self._require_mission().confirm(expected_stage)
+    def confirm(self, expected_stage, *, transit_follower=None):
+        return self._require_mission().confirm(
+            expected_stage, transit_follower=transit_follower)
 
-    def record_mock_arrival(self, expected_stage, *, ascent_world_height_m=None):
-        return self._require_mission().record_mock_arrival(
-            expected_stage, ascent_world_height_m=ascent_world_height_m)
+    def record_mock_arrival(self, expected_stage):
+        return self._require_mission().record_mock_arrival(expected_stage)
 
     def preview(self, leader):
         if self.phase is not EntryReviewPhase.CAPTURED:
@@ -498,12 +501,12 @@ class RelativeStreamRehearsal:
         self._streamer.stop()
         return False
 
-    def confirm(self, expected_stage):
-        return self._session.confirm(expected_stage)
+    def confirm(self, expected_stage, *, transit_follower=None):
+        return self._session.confirm(
+            expected_stage, transit_follower=transit_follower)
 
-    def record_mock_arrival(self, expected_stage, *, ascent_world_height_m=None):
-        return self._session.record_mock_arrival(
-            expected_stage, ascent_world_height_m=ascent_world_height_m)
+    def record_mock_arrival(self, expected_stage):
+        return self._session.record_mock_arrival(expected_stage)
 
     def _local_pose(self, pose):
         return (self._transform.world_to_local_position(pose.position_m),
