@@ -10,6 +10,9 @@ from formation.relative_rehearsal import (
     EntryCaptureReview, EntryReviewPhase, RelativeSessionRehearsal,
 )
 from controller.flight_feedback import FlightFeedback
+from controller.setpoint_streamer import SetpointStreamer
+from state.coordinate_transform import CoordinateTransform
+from state.yaw_state import yaw_error
 from formation.relative_sequence import STAGES, Stage, ReviewStatus, MixedReviewStatus
 from formation.relative_preview import IllustrativePose
 from formation.relative_task import RelativeTask, HorizontalOffset, MixedReviewPlan, RelativeWaypoint
@@ -617,6 +620,117 @@ class MixedReferenceRehearsalTests(unittest.TestCase):
         self.assertIs(session.review,state)
         session.stop()
         self.assertIsNone(self.inspect_pose_error(session,self.leader,self.entry))
+
+
+    def test_local_reference_uses_follower_transform_and_current_leader(self):
+        transform = CoordinateTransform(math.pi/2,Vector3(1,2,3))
+        session = self.session_at_p1()
+        for leader,expected,yaw_deg in (
+            (self.leader,(21,11,-31),-20),
+            (self.moved,(36,32,-51),70),
+        ):
+            pos,yaw = session.preview_local(leader,follower_transform=transform)
+            for a,b in zip(pos.as_tuple(),expected):
+                self.assertAlmostEqual(a,b)
+            self.assertAlmostEqual(math.degrees(yaw),yaw_deg)
+        self.assertEqual(session.review.active_stage,"P1")
+        session.record_mock_arrival("P1")
+        pos,yaw = session.preview_local(self.moved,follower_transform=transform)
+        self.assertAlmostEqual(pos.x,36)
+        self.assertAlmostEqual(math.degrees(yaw),70)
+        session.confirm("P2")
+        pos,yaw = session.preview_local(self.moved,follower_transform=transform)
+        for a,b in zip(pos.as_tuple(),(40,28,-46)):
+            self.assertAlmostEqual(a,b)
+        self.assertAlmostEqual(math.degrees(yaw),120)
+
+    def test_local_reference_roundtrip_and_unavailable_states(self):
+        transform = CoordinateTransform(.71,Vector3(3,-2,1))
+        for session in (self.session_review(),self.captured_session()):
+            self.assertIsNone(session.preview_local(self.leader,follower_transform=transform))
+        session = self.session_at_p1()
+        expected = session.preview(self.moved)
+        pos,yaw = session.preview_local(self.moved,follower_transform=transform)
+        for a,b in zip(transform.local_to_world_position(pos).as_tuple(),
+                       expected.world_position_m.as_tuple()):
+            self.assertAlmostEqual(a,b)
+        self.assertAlmostEqual(yaw_error(transform.local_x_yaw_rad-yaw,
+                                         expected.world_yaw_rad),0)
+        with self.assertRaises(ValueError):
+            session.preview_local(self.leader,follower_transform=None)
+        session.stop()
+        self.assertIsNone(session.preview_local(self.leader,follower_transform=transform))
+
+    def test_existing_streamer_accepts_dynamic_reference_in_memory(self):
+        # Use only a list recorder, never a MAVLink sender.
+        transform = CoordinateTransform(math.pi/2,Vector3(1,2,3))
+        session = self.session_at_p1()
+        packets = []
+        def record(x,y,z,*,yaw):
+            packets.append((x,y,z,yaw))
+            return True
+        streamer = SetpointStreamer(record)
+        now = 1_000_000_000
+        streamer.start(now)
+        # Synthetic clock; unchanged streamer defaults, not approved flight settings.
+        for i in range(61):
+            now = 1_000_000_000+i*50_000_000
+            if i == 20:
+                session.record_mock_arrival("P1")
+            if i == 40:
+                session.confirm("P2")
+            leader = self.leader if i%2 == 0 else self.moved
+            pos,yaw = session.preview_local(leader,follower_transform=transform)
+            self.assertTrue(streamer.tick(pos,now_ns=now,yaw=yaw))
+            # Independent expected local coordinates and yaw.
+            if i < 40:
+                xyz,deg = ((21,11,-31),-20) if i%2 == 0 else ((36,32,-51),70)
+            else:
+                xyz,deg = ((17,7,-26),120-90) if i%2 == 0 else ((40,28,-46),120)
+            # P2 at leader=(10,20,30), yaw=90deg:
+            # world=(8,19,29), world yaw=60deg, local=(17,7,-26), yaw=30deg.
+            for a,b in zip(packets[-1][:3],xyz):
+                self.assertAlmostEqual(a,b)
+            self.assertAlmostEqual(math.degrees(packets[-1][3]),deg)
+            if i < 40:
+                self.assertEqual(session.review.active_stage,"P1")
+            self.assertFalse(streamer.tick(pos,now_ns=now+1_000_000,yaw=yaw))
+        self.assertEqual(len(packets),61)
+        self.assertEqual(streamer.get_statistics()["max_gap_ms"],50)
+        self.assertFalse(streamer.failed)
+        # Explicit offline harness cleanup, not a runtime ownership implementation.
+        session.stop()
+        streamer.stop()
+        self.assertIsNone(session.preview_local(self.moved,follower_transform=transform))
+        self.assertFalse(streamer.tick(pos,now_ns=now+50_000_000,yaw=yaw))
+        self.assertEqual(len(packets),61)
+
+    def test_existing_streamer_failure_is_not_success_or_arrival(self):
+        session = self.session_at_p1()
+        transform = CoordinateTransform(0,Vector3(0,0,0))
+        pos,yaw = session.preview_local(self.leader,follower_transform=transform)
+        for failure in ("TX_FAILED","SEND_GAP_TIMEOUT"):
+            packets = []
+            def record(x,y,z,*,yaw):
+                packets.append((x,y,z,yaw))
+                return failure != "TX_FAILED"
+            streamer = SetpointStreamer(record)
+            now = 1_000_000_000
+            streamer.start(now)
+            first = streamer.tick(pos,now_ns=now,yaw=yaw)
+            if failure == "SEND_GAP_TIMEOUT":
+                self.assertTrue(first)
+                self.assertFalse(streamer.tick(pos,now_ns=now+201_000_000,yaw=yaw))
+            else:
+                self.assertFalse(first)
+            self.assertTrue(streamer.failed)
+            self.assertEqual(streamer.reason,failure)
+            self.assertFalse(streamer.tick(pos,now_ns=now+250_000_000,yaw=yaw))
+            self.assertEqual(len(packets),1)
+            self.assertEqual(session.review.active_stage,"P1")
+            self.assertIs(session.review.status,MixedReviewStatus.REVIEWING)
+            # Sender failure is demonstrated, not yet wired to session ownership.
+            streamer.stop()
 
 
 if __name__ == "__main__":

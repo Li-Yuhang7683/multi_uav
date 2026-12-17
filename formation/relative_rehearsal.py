@@ -4,7 +4,8 @@ from enum import Enum
 import math
 from localization.diagnostics import DiagnosticReport
 from localization.models import finite_number
-from state.yaw_state import yaw_error
+from state.yaw_state import yaw_error, world_to_local_yaw
+from state.coordinate_transform import CoordinateTransform
 from controller.flight_feedback import FlightFeedback
 
 from .relative_preview import IllustrativePose, illustrate, illustrate_reference
@@ -372,6 +373,24 @@ class RelativeSessionRehearsal:
             self._capture._end(EntryReviewPhase.FAULT, "MOCK_LEADER_REFERENCE_INVALID")
             self._sync_termination()
             raise
+
+    def preview_local(self, leader, *, follower_transform):
+        """Convert the active illustrative reference for offline interface checks.
+
+        Caller supplies the synthetic follower transform, not the leader's.
+        The return value is not a validated, authorized or smoothed setpoint.
+        No sender, scheduling or actual transform activation is performed.
+        """
+        if not isinstance(follower_transform, CoordinateTransform):
+            raise ValueError("Expected illustrative follower transform")
+        target = self.preview(leader)
+        if target is None:
+            return None
+        local = follower_transform.world_to_local_position(target.world_position_m)
+        yaw = world_to_local_yaw(follower_transform, target.world_yaw_rad)
+        if not all(finite_number(v) for v in (*local.as_tuple(), yaw)):
+            raise ValueError("Invalid illustrative local reference")
+        return local, yaw
 
     def inspect_arrival(self, leader, follower, *, horizontal_tolerance_m,
                         vertical_tolerance_m, yaw_tolerance_rad):
