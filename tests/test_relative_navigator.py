@@ -57,7 +57,8 @@ class RelativeNavigatorTests(unittest.TestCase):
     def reach(self,stage):
         for _ in range(100):
             self.tick()
-            if self.nav.sequence.status in (MixedReviewStatus.HOLDING,MixedReviewStatus.FINAL_HOLD):
+            if (self.nav.sequence.status in (MixedReviewStatus.HOLDING,MixedReviewStatus.FINAL_HOLD)
+                    and self.nav.within):
                 break
         self.assertFalse(self.nav.terminated,self.nav.reason)
         self.assertEqual(self.nav.sequence.active_stage,stage)

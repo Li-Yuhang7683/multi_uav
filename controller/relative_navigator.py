@@ -137,8 +137,10 @@ class RelativeNavigator:
         return (math.hypot(actual.x-position.x, actual.y-position.y) <= l.horizontal_tolerance_m
                 and abs(actual.z-position.z) <= l.vertical_tolerance_m
                 and abs(yaw_error(yaw, follower.yaw_rad)) <= l.yaw_tolerance_rad
-                and math.dist(self.reference.as_tuple(), position.as_tuple()) <= 1e-8
-                and abs(yaw_error(yaw, self.reference_yaw)) <= 1e-8)
+                and math.hypot(self.reference.x-position.x,self.reference.y-position.y)
+                    <= l.horizontal_tolerance_m
+                and abs(self.reference.z-position.z) <= l.vertical_tolerance_m
+                and abs(yaw_error(yaw,self.reference_yaw)) <= l.yaw_tolerance_rad)
 
     def _slew(self, position, yaw, now_ns):
         dt = (now_ns-self.last_reference_ns)/1e9
