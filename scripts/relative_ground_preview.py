@@ -69,6 +69,87 @@ def pair_snapshot(world, registry, leader, follower, now_ns):
     return tuple(poses)
 
 
+class ContinuousGroundObservation:
+    """Bounded disarmed observation; receive-time metrics, not flight readiness.
+
+    Call sample after each poll. No reuse of a failed sample, and no recovery
+    within an observation. Duration is a test bound, not a flight policy.
+    """
+
+    def __init__(self, duration_s):
+        if type(duration_s) is not int or not 1 <= duration_s <= 120:
+            raise ValueError("Observation duration must be 1..120 integer seconds")
+        self.duration_ns = duration_s * 1_000_000_000
+        self.start_ns = None
+        self.last_ns = None
+        self.last_stamps = None
+        self.identity = None
+        self.resets = None
+        self.check_count = 0
+        self.update_counts = [0,0,0,0]
+        self.max_age_ms = [0.0,0.0,0.0,0.0]
+        self.max_skew_ms = 0.0
+        self.max_check_gap_ms = 0.0
+        self.failed = False
+        self.complete = False
+
+    def sample(self, world, registry, leader, follower, now_ns):
+        if self.failed or self.complete:
+            raise RuntimeError("OBSERVATION_TERMINAL")
+        try:
+            if type(now_ns) is not int or now_ns < 0 or (
+                    self.last_ns is not None and now_ns < self.last_ns):
+                raise RuntimeError("OBSERVATION_CLOCK_INVALID")
+            poses = pair_snapshot(world, registry, leader, follower, now_ns)
+            states = tuple(world.get_state(n) for n in (leader, follower))
+            stamps = tuple(v for state in states for v in (
+                state.world.timestamp.receive_time_ns,
+                state.attitude.euler_timestamp.receive_time_ns))
+            identities = tuple((p.vehicle_id, p.frame_id) for p in poses)
+            resets = tuple(state.reset.odometry_reset_counter for state in states)
+            if self.start_ns is None:
+                self.start_ns = now_ns
+                self.identity = identities
+                self.resets = resets
+            else:
+                if identities != self.identity:
+                    raise RuntimeError("OBSERVATION_IDENTITY_CHANGED")
+                if resets != self.resets:
+                    raise RuntimeError("OBSERVATION_RESET_CHANGED")
+                if any(new < old for new,old in zip(stamps,self.last_stamps)):
+                    raise RuntimeError("OBSERVATION_TIMESTAMP_BACKWARD")
+                for i,(new,old) in enumerate(zip(stamps,self.last_stamps)):
+                    self.update_counts[i] += int(new > old)
+                self.max_check_gap_ms = max(
+                    self.max_check_gap_ms, (now_ns-self.last_ns)/1e6)
+            self.last_ns = now_ns
+            self.last_stamps = stamps
+            self.check_count += 1
+            for i, stamp in enumerate(stamps):
+                self.max_age_ms[i] = max(self.max_age_ms[i], (now_ns-stamp)/1e6)
+            self.max_skew_ms = max(self.max_skew_ms, (max(stamps)-min(stamps))/1e6)
+            if now_ns-self.start_ns >= self.duration_ns:
+                if not all(self.update_counts):
+                    raise RuntimeError("OBSERVATION_STREAM_NOT_UPDATED")
+                self.complete = True
+            return poses
+        except (RuntimeError, ValueError):
+            self.failed = True
+            raise
+
+    def summary(self):
+        return dict(
+            elapsed_s=0.0 if self.start_ns is None else (self.last_ns-self.start_ns)/1e9,
+            checks=self.check_count,
+            observed_updates=dict(zip(("leader_position","leader_yaw",
+                                       "follower_position","follower_yaw"),self.update_counts)),
+            max_receive_age_ms=dict(zip(("leader_position","leader_yaw",
+                                         "follower_position","follower_yaw"),self.max_age_ms)),
+            max_pair_receive_skew_ms=self.max_skew_ms,
+            max_check_gap_ms=self.max_check_gap_ms,
+            complete=self.complete, failed=self.failed)
+
+
 def report(leader, follower, registry, world, now_ns, task=None, catalog=None):
     relative = leader.to_relative(follower.position_m)
     print("GROUND OBSERVATION ONLY | flight_authorized=False")
@@ -110,6 +191,9 @@ def parse_task(argv=None):
     group.add_argument("--waypoint",type=float,nargs=4,action="append",
                        metavar=("X","Y","Z","YAW"),
                        help="Repeat for ordered static leader-relative FLU meters and yaw degrees")
+    group.add_argument("--observe-seconds",type=int,choices=range(1,121),
+                       metavar="SECONDS",
+                       help="Bounded continuous disarmed observation (1..120 seconds)")
     args = parser.parse_args(argv)
     task = None
     try:
@@ -145,12 +229,13 @@ def main():
     requested = set()
     activated = set()
     last_reason = "WAITING"
+    observation = None
     print("GROUND ONLY | no position setpoints, arming or mode commands")
     try:
         fleet.open()
         deadline = time.monotonic()+20
         next_report = 0.0
-        while time.monotonic() < deadline:
+        while observation is not None or time.monotonic() < deadline:
             world.update_many(fleet.poll(.005))
             now_ns = time.monotonic_ns()
             for name in fleet.vehicle_names:
@@ -175,18 +260,42 @@ def main():
                       and state.reset.timestamp.is_fresh(3000,now_ns)):
                     world.activate(name,now_ns=now_ns)
                     activated.add(name)
-            try:
-                leader,follower = pair_snapshot(world,registry,args.leader,args.follower,now_ns)
-            except (RuntimeError,ValueError) as exc:
-                last_reason = str(exc)
-                if time.monotonic() >= next_report:
-                    print("[WAIT]",last_reason,flush=True)
-                    next_report = time.monotonic()+1
-                continue
-            report(leader,follower,registry,world,now_ns,task,catalog)
-            print("[PASS] DUAL GROUND SNAPSHOT")
-            return 0
+            if observation is None:
+                try:
+                    leader,follower = pair_snapshot(world,registry,args.leader,args.follower,now_ns)
+                except (RuntimeError,ValueError) as exc:
+                    last_reason = str(exc)
+                    if time.monotonic() >= next_report:
+                        print("[WAIT]",last_reason,flush=True)
+                        next_report = time.monotonic()+1
+                    continue
+                report(leader,follower,registry,world,now_ns,task,catalog)
+                print("[PASS] DUAL GROUND SNAPSHOT")
+                if args.observe_seconds is None:
+                    return 0
+                observation = ContinuousGroundObservation(args.observe_seconds)
+                print("CONTINUOUS GROUND OBSERVATION ONLY | flight_authorized=False",
+                      flush=True)
+                next_report = time.monotonic()+1
+
+            leader,follower = observation.sample(
+                world,registry,args.leader,args.follower,now_ns)
+            if observation.complete:
+                print("OBSERVATION_SUMMARY:",observation.summary())
+                print("[PASS] CONTINUOUS DUAL GROUND OBSERVATION")
+                return 0
+            if time.monotonic() >= next_report:
+                print("[OBSERVE]",observation.summary(),
+                      "FOLLOWER_RELATIVE_FLU_M:",leader.to_relative(follower.position_m).as_tuple(),
+                      "RELATIVE_YAW_DEG:",round(math.degrees(yaw_error(follower.yaw_rad,leader.yaw_rad)),3),
+                      flush=True)
+                next_report = time.monotonic()+1
         raise RuntimeError("Ground snapshot timeout: "+last_reason)
+    except (RuntimeError, ValueError, KeyboardInterrupt):
+        if observation is not None:
+            observation.failed = True
+            print("[FAIL] CONTINUOUS GROUND OBSERVATION",observation.summary(),flush=True)
+        raise
     finally:
         fleet.close()
         for name in fleet.vehicle_names:

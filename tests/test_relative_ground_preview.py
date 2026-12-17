@@ -7,6 +7,7 @@ from types import SimpleNamespace
 
 from scripts.relative_ground_preview import (
     validate_pair, snapshot, pair_snapshot, parse_task, report, FRAME,
+    ContinuousGroundObservation,
 )
 from formation.relative_task import RelativeTask, RelativeWaypointTask
 from localization.models import MissionFrame, LocalizationAssignment
@@ -146,6 +147,108 @@ class GroundTests(unittest.TestCase):
         self.assertTrue(rows[0].startswith("P1 RELATIVE_FLU_M="))
         self.assertTrue(rows[1].startswith("P2 RELATIVE_FLU_M="))
         self.assertIn("[PASS] STATIC RELATIVE WAYPOINT PREVIEW",lines)
+
+
+
+class ContinuousGroundTests(unittest.TestCase):
+    def setUp(self):
+        self.a,pa = fixture("a",1,ZERO)
+        self.b,pb = fixture("b",2,Vector3(0,1,0))
+        self.registry = VehicleRegistry((pa,pb),source_system_id=245)
+        self.world = SimpleNamespace(is_active=lambda n: True,
+                                     get_state={"a":self.a,"b":self.b}.__getitem__,
+                                     transforms={"a":TRANSFORM,"b":TRANSFORM})
+
+    def refresh(self, now, *, state=None):
+        for s in ((self.a,self.b) if state is None else (state,)):
+            ts = DataTimestamp(receive_time_ns=now)
+            s.local = replace(s.local,timestamp=ts)
+            s.world = replace(s.world,timestamp=ts)
+            s.attitude = replace(s.attitude,euler_timestamp=ts)
+            s.flight = replace(s.flight,heartbeat_timestamp=ts,landed_timestamp=ts)
+            s.estimator = replace(s.estimator,timestamp=ts)
+            s.reset = replace(s.reset,timestamp=ts)
+
+    def sample(self, obs, now):
+        return obs.sample(self.world,self.registry,"a","b",now)
+
+    def test_observation_duration_and_unique_updates(self):
+        obs = ContinuousGroundObservation(1)
+        self.sample(obs,NOW)
+        self.sample(obs,NOW+10_000_000)
+        self.assertEqual(obs.update_counts,[0,0,0,0])
+        self.assertFalse(obs.complete)
+        for i in range(1,21):
+            now = NOW+i*50_000_000
+            self.refresh(now)
+            self.sample(obs,now)
+        self.assertTrue(obs.complete)
+        self.assertEqual(obs.update_counts,[20,20,20,20])
+        self.assertEqual(obs.summary()["elapsed_s"],1.0)
+        self.assertEqual(obs.summary()["checks"],22)
+        self.assertEqual(obs.max_age_ms,[10.0]*4)
+        with self.assertRaisesRegex(RuntimeError,"OBSERVATION_TERMINAL"):
+            self.sample(obs,NOW+1_000_000_000)
+
+    def test_observation_stale_and_no_recovery(self):
+        for stale in ("position","yaw"):
+            with self.subTest(stale=stale):
+                self.refresh(NOW)
+                obs = ContinuousGroundObservation(1)
+                self.sample(obs,NOW)
+                now = NOW+101_000_000
+                self.refresh(now)
+                ts = DataTimestamp(receive_time_ns=NOW)
+                if stale == "position":
+                    self.b.world = replace(self.b.world,timestamp=ts)
+                else:
+                    self.b.attitude = replace(self.b.attitude,euler_timestamp=ts)
+                with self.assertRaisesRegex(RuntimeError,"STALE"):
+                    self.sample(obs,now)
+                self.assertTrue(obs.failed)
+                self.refresh(now)
+                with self.assertRaisesRegex(RuntimeError,"OBSERVATION_TERMINAL"):
+                    self.sample(obs,now)
+
+    def test_observation_reset_and_transform_failure(self):
+        obs = ContinuousGroundObservation(1)
+        self.sample(obs,NOW)
+        self.b.reset = replace(self.b.reset,odometry_reset_counter=2)
+        with self.assertRaisesRegex(RuntimeError,"RESET_CHANGED"):
+            self.sample(obs,NOW)
+        self.assertTrue(obs.failed)
+        obs = ContinuousGroundObservation(1)
+        self.sample(obs,NOW)
+        self.world.is_active = lambda name: name == "a"
+        with self.assertRaisesRegex(RuntimeError,"TRANSFORM_INACTIVE"):
+            self.sample(obs,NOW)
+        self.assertTrue(obs.failed)
+
+    def test_observation_ground_and_clock_failure(self):
+        obs = ContinuousGroundObservation(1)
+        self.sample(obs,NOW)
+        with self.assertRaisesRegex(RuntimeError,"CLOCK_INVALID"):
+            self.sample(obs,NOW-1)
+        self.assertTrue(obs.failed)
+        obs = ContinuousGroundObservation(1)
+        self.sample(obs,NOW)
+        self.b.flight = replace(self.b.flight,armed=True)
+        with self.assertRaisesRegex(RuntimeError,"GROUND_STATE_NOT_CONFIRMED"):
+            self.sample(obs,NOW)
+        self.assertTrue(obs.failed)
+
+    def test_observation_cli_bounds_and_exclusivity(self):
+        base = ["--leader","a","--follower","b"]
+        args,task = parse_task(base+["--observe-seconds","10"])
+        self.assertEqual(args.observe_seconds,10)
+        self.assertIsNone(task)
+        for suffix in (["--observe-seconds","0"],["--observe-seconds","121"],
+                       ["--observe-seconds","10","--waypoint","1","2","3","0"]):
+            with redirect_stderr(StringIO()),self.assertRaises(SystemExit):
+                parse_task(base+suffix)
+        for duration in (0,121,True,1.5):
+            with self.assertRaises(ValueError):
+                ContinuousGroundObservation(duration)
 
 
 if __name__ == "__main__":
