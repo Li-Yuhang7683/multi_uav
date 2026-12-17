@@ -65,6 +65,8 @@ class RelativeNavigator:
         self.target_yaw = None
         self.navigation_point = None
         self.point_generation = 0
+        self.point_sample_ns = None
+        self.last_follower_sample_ns = None
         # Reuse explicit arrival tolerances, but prevent a full 5 cm step
         # from being declared reached at its starting position.
         self.point_tolerance_m = min(limits.horizontal_tolerance_m,
@@ -94,7 +96,8 @@ class RelativeNavigator:
                 and feedback.offboard in (True, False)
                 and feedback.offboard is not None)
 
-    def start(self, leader, follower, feedback, authorization, *, now_ns):
+    def start(self, leader, follower, feedback, authorization, *,
+              now_ns, follower_sample_ns):
         if self.terminated or self.fsm.phase is not OffboardPhase.IDLE:
             raise RuntimeError("Session cannot restart")
         self._poses(leader, follower)
@@ -103,6 +106,10 @@ class RelativeNavigator:
             raise RuntimeError("Initial Position authorization required")
         if type(now_ns) is not int or now_ns < 0:
             raise ValueError("Invalid clock")
+        if type(follower_sample_ns) is not int or not 0 <= follower_sample_ns <= now_ns:
+            raise ValueError("Invalid follower position receive timestamp")
+        self.last_follower_sample_ns = follower_sample_ns
+        self.point_sample_ns = follower_sample_ns
         self._check_target(follower.position_m)
         self.fsm.start(OffboardInputs(data_ready=True, flight_authorized=True,
             armed=True, airborne=True), now_s=now_ns/1e9)
@@ -144,8 +151,10 @@ class RelativeNavigator:
         target = illustrate_reference(leader, self.entry, **kwargs)
         return target.world_position_m, target.world_yaw_rad
 
-    def _point_reached(self, follower):
+    def _point_reached(self, follower, sample_ns):
         return (self.navigation_point is not None
+                and self.point_sample_ns is not None
+                and sample_ns > self.point_sample_ns
                 and math.dist(follower.position_m.as_tuple(),
                               self.navigation_point.as_tuple()) <= self.point_tolerance_m)
 
@@ -158,10 +167,10 @@ class RelativeNavigator:
             return destination
         return Vector3(*(a+d*POINT_STEP_M/distance for a,d in zip(actual.as_tuple(),delta)))
 
-    def _at_target(self, follower, position, yaw):
+    def _at_target(self, follower, position, yaw, sample_ns):
         l = self.limits
         actual = follower.position_m
-        return (self._point_reached(follower)
+        return (self._point_reached(follower,sample_ns)
                 and math.hypot(actual.x-position.x, actual.y-position.y) <= l.horizontal_tolerance_m
                 and abs(actual.z-position.z) <= l.vertical_tolerance_m
                 and abs(yaw_error(yaw, follower.yaw_rad)) <= l.yaw_tolerance_rad
@@ -185,7 +194,8 @@ class RelativeNavigator:
             self.reference_yaw+math.copysign(max_yaw,error))
         return result,new_yaw
 
-    def update(self, leader, follower, feedback, *, now_ns, next_requested=False):
+    def update(self, leader, follower, feedback, *, now_ns,
+               follower_sample_ns, next_requested=False):
         """Read current poses at the 20 Hz send tick and refresh destination A.
 
         Keep one short position target B until measured follower arrival.
@@ -200,6 +210,11 @@ class RelativeNavigator:
         if type(now_ns) is not int or now_ns < self.last_ns:
             return self.stop("CLOCK_INVALID", fault=True)
         self.last_ns = now_ns
+        if (type(follower_sample_ns) is not int
+                or not 0 <= follower_sample_ns <= now_ns
+                or follower_sample_ns < self.last_follower_sample_ns):
+            return self.stop("FOLLOWER_SAMPLE_TIME_INVALID",now_ns=now_ns,fault=True)
+        self.last_follower_sample_ns = follower_sample_ns
         try:
             self._poses(leader, follower)
             if not self._valid_feedback(feedback):
@@ -219,6 +234,7 @@ class RelativeNavigator:
             if just_entered:
                 self.entry = follower
                 self.navigation_point = follower.position_m
+                self.point_sample_ns = follower_sample_ns
             # One clock for the target generator and existing sender. Keep
             # the fast telemetry loop independent, including immediate mode exit.
             due = now_ns >= self.streamer.next_send_ns
@@ -226,7 +242,7 @@ class RelativeNavigator:
                 return False
             position,yaw = self._desired(leader)
             self._check_target(position)
-            self.within = self.entry is not None and self._at_target(follower,position,yaw)
+            self.within = self.entry is not None and self._at_target(follower,position,yaw,follower_sample_ns)
             if self.within and self.sequence.status is MixedReviewStatus.REVIEWING:
                 self.sequence = self.sequence.record_mock_arrival(self.sequence.active_stage)
             # Reject an early request, including one received at initial entry.
@@ -250,7 +266,7 @@ class RelativeNavigator:
             generated = False
             if self.sequence.reference_mode is None:
                 point = position
-            elif self._point_reached(follower):
+            elif self._point_reached(follower,follower_sample_ns):
                 point = self._next_point(follower.position_m,position)
                 generated = point != self.navigation_point
             self._check_target(point)
@@ -268,6 +284,7 @@ class RelativeNavigator:
                 self.navigation_point = point
                 if generated:
                     self.point_generation += 1
+                    self.point_sample_ns = follower_sample_ns
                 self.reference,self.reference_yaw = ref,ref_yaw
                 self.last_reference_ns = now_ns
             return sent

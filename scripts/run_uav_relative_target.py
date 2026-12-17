@@ -18,7 +18,7 @@ from communication.fleet_manager import FleetManager
 from controller.flight_feedback import read_flight_feedback
 from controller.hover_readiness import HoverReadiness
 from controller.relative_navigator import RelativeNavigator, RelativeLimits, TARGET_UPDATE_HZ, POINT_STEP_M
-from formation.relative_preview import IllustrativePose
+from formation.relative_preview import IllustrativePose, illustrate_reference
 from formation.relative_task import MixedReviewPlan, HorizontalOffset, RelativeWaypoint
 from safety.safety_monitor import SafetyMonitor
 from safety.target_guard import TargetGuard
@@ -49,7 +49,10 @@ def parse_args(argv=None):
     p.add_argument("--tolerance", type=float, nargs=3, metavar=("XY_M","Z_M","YAW_DEG"))
     p.add_argument("--feedback-age-ms", type=float)
     p.add_argument("--heading-confirmed", action="store_true")
-    p.add_argument("--execute", action="store_true")
+    mode = p.add_mutually_exclusive_group()
+    mode.add_argument("--execute", action="store_true")
+    mode.add_argument("--check-ground", action="store_true",
+                      help="Read actual disarmed poses and inspect planned endpoints; no setpoints")
     return p.parse_args(argv)
 
 
@@ -181,7 +184,8 @@ def execute_session(fleet, world, plan, guard, verified, args, limits):
                     verified,heading_confirmed=args.heading_confirmed,manual_authorized=args.execute,
                     reset_monitor_verified=RESET_INTERLOCK_TESTED,
                     handover_verified=HANDOVER_VERIFIED[plan.follower_vehicle_id],stable_hover=True)
-                nav.start(leader,follower,ff,auth,now_ns=now)
+                nav.start(leader,follower,ff,auth,now_ns=now,
+                          follower_sample_ns=fs.world.timestamp.receive_time_ns)
                 break
         else:
             raise RuntimeError("Position hover timeout")
@@ -204,7 +208,9 @@ def execute_session(fleet, world, plan, guard, verified, args, limits):
                 if command in ("stop",""):
                     nav.stop("OPERATOR_STOP",now_ns=now)
                     break
-            nav.update(leader,follower,ff,now_ns=now,next_requested=command=="next")
+            nav.update(leader,follower,ff,now_ns=now,
+                       follower_sample_ns=fs.world.timestamp.receive_time_ns,
+                       next_requested=command=="next")
             if nav.fsm.phase != last_phase:
                 print("[PHASE]",nav.fsm.phase.value)
                 if nav.fsm.phase.value=="WAIT_OFFBOARD":
@@ -227,6 +233,58 @@ def execute_session(fleet, world, plan, guard, verified, args, limits):
         nav.stop()
         fleet.close()
         print("[STOP] Position transmission stopped; use RC takeover / native failsafe")
+
+
+def preview_ground_endpoints(plan, leader, follower):
+    """Illustrative endpoints from current disarmed poses, not airborne capture."""
+    common = dict(relative_yaw_deg=plan.relative_yaw_deg)
+    upper_z = leader.position_m.z + plan.upper_height_m
+    result = [
+        ("ASCEND", illustrate_reference(leader,follower,mode="ASCEND",
+                                        relative_height_m=plan.upper_height_m,**common)),
+        ("TRANSIT", illustrate_reference(leader,follower,mode="TRANSIT",
+                                         horizontal=plan.first_horizontal,
+                                         held_world_height_m=upper_z,**common)),
+        ("DESCEND", illustrate_reference(leader,follower,mode="RELATIVE_XYZ",
+                                          horizontal=plan.first_horizontal,
+                                          relative_height_m=plan.lower_height_m,**common)),
+    ]
+    for i, point in enumerate(plan.waypoints,1):
+        result.append((f"P{i}",illustrate_reference(leader,follower,mode="RELATIVE_XYZ",
+            relative_yaw_deg=point.relative_yaw_deg,
+            horizontal=HorizontalOffset(point.forward_m,point.left_m),
+            relative_height_m=point.up_m)))
+    return tuple(result)
+
+
+def check_ground(fleet, world, plan, guard, age_ms):
+    """Use real current poses with no navigator/sender constructed."""
+    fleet.open()
+    try:
+        (leader,ls,lf,lc),(follower,fs,ff,fc) = prepare_pair(
+            world,fleet,plan,SafetyMonitor(),age_ms)
+        if not all(leader_reference_ready(fb,on_ground=True) for fb in (lf,ff)):
+            raise RuntimeError("Ground check requires both aircraft disarmed and landed")
+        print("Leader WORLD:",leader.position_m.as_tuple(),
+              "YawDeg:",math.degrees(leader.yaw_rad))
+        print("Follower WORLD:",follower.position_m.as_tuple(),
+              "YawDeg:",math.degrees(follower.yaw_rad))
+        print("Preview only: actual airborne entry XY and transit Z will be captured later")
+        accepted = True
+        for stage, target in preview_ground_endpoints(plan,leader,follower):
+            check = guard.check_target(target.world_position_m)
+            accepted = accepted and check.accepted
+            print(stage,"WORLD:",target.world_position_m.as_tuple(),
+                  "YawDeg:",math.degrees(target.world_yaw_rad),
+                  "Bounds:", "PASS" if check.accepted else "|".join(check.reasons))
+        stats = fleet.get_statistics()
+        print("Position targets sent:", {
+            n:stats[n].get("TX_LOCAL_POSITION_TARGET",0) for n in fleet.vehicle_names})
+        if not accepted:
+            raise RuntimeError("One or more illustrative endpoints outside existing bounds")
+        print("[PASS] Actual ground poses and illustrative endpoints; no flight commands")
+    finally:
+        fleet.close()
 
 
 def main(argv=None):
@@ -254,6 +312,12 @@ def main(argv=None):
         print("Plan:",plan)
         print("Stages: ALIGN_YAW ASCEND TRANSIT DESCEND",
               *("P"+str(i+1) for i in range(len(plan.waypoints))))
+        if args.check_ground:
+            if (args.feedback_age_ms is None or not math.isfinite(args.feedback_age_ms)
+                    or args.feedback_age_ms<=0):
+                raise ValueError("Explicit feedback age required for ground check")
+            check_ground(fleet,world,plan,guard,args.feedback_age_ms)
+            return
         if not args.execute:
             print("[PASS] Relative mission configuration loaded; no UDP opened")
             print("[LOCKED] Real relative execution pending integration review")

@@ -14,7 +14,7 @@ from safety.target_guard import FlightBounds,TargetGuard
 from state.coordinate_transform import CoordinateTransform
 from state.vehicle_state import Vector3
 from state.yaw_state import yaw_error
-from scripts.run_uav_relative_target import main, leader_reference_ready
+from scripts.run_uav_relative_target import main, leader_reference_ready, preview_ground_endpoints
 
 
 class RelativeNavigatorTests(unittest.TestCase):
@@ -43,11 +43,12 @@ class RelativeNavigatorTests(unittest.TestCase):
             p,y=self.records[-1]
             self.follower=replace(self.follower,position_m=p,yaw_rad=y)
         return self.nav.update(self.leader,self.follower,self.fb(offboard),
-                               now_ns=self.now,next_requested=next_requested)
+                               now_ns=self.now,follower_sample_ns=self.now,
+                               next_requested=next_requested)
 
     def enter(self):
         self.nav.start(self.leader,self.follower,self.fb(),SimpleNamespace(authorized=True),
-                       now_ns=self.now)
+                       now_ns=self.now,follower_sample_ns=self.now)
         for _ in range(33):
             self.tick(offboard=False)
         self.assertIs(self.nav.fsm.phase,OffboardPhase.WAIT_OFFBOARD)
@@ -142,7 +143,8 @@ class RelativeNavigatorTests(unittest.TestCase):
                     start_position.x+.5*(now-start)/1e9,start_position.y,start_position.z))
                 pos,yaw=self.records[-1]
                 self.follower=replace(self.follower,position_m=pos,yaw_rad=yaw)
-                sent=self.nav.update(self.leader,self.follower,self.fb(True),now_ns=now)
+                sent=self.nav.update(self.leader,self.follower,self.fb(True),now_ns=now,
+                                     follower_sample_ns=now)
                 self.assertEqual(sent,i%10==0)
                 if sent:
                     self.assertAlmostEqual(self.nav.target.x,start_target.x+.5*(now-start)/1e9)
@@ -156,7 +158,8 @@ class RelativeNavigatorTests(unittest.TestCase):
         self.assertEqual(len(self.records)-count,20)
         self.assertEqual(self.nav.streamer.get_statistics()["max_gap_ms"],50)
         # Mode exit still stops before the next send deadline.
-        self.nav.update(self.leader,self.follower,self.fb(False),now_ns=start+1_005_000_000)
+        self.nav.update(self.leader,self.follower,self.fb(False),now_ns=start+1_005_000_000,
+                        follower_sample_ns=start+1_005_000_000)
         self.assertEqual(self.nav.reason,"MODE_EXIT")
         self.assertFalse(self.nav.streamer.running)
 
@@ -165,7 +168,8 @@ class RelativeNavigatorTests(unittest.TestCase):
         count=len(self.records)
         # An operator command need not land exactly on the 50 ms boundary.
         self.assertFalse(self.nav.update(self.leader,self.follower,self.fb(True),
-                         now_ns=self.now+5_000_000,next_requested=True))
+                         now_ns=self.now+5_000_000,follower_sample_ns=self.now+5_000_000,
+                         next_requested=True))
         self.assertEqual(self.nav.sequence.active_stage,"ALIGN_YAW")
         self.assertEqual(len(self.records),count)
         self.assertTrue(self.tick())
@@ -241,6 +245,42 @@ class RelativeNavigatorTests(unittest.TestCase):
             main(args)
             with self.assertRaisesRegex(RuntimeError,"transmission locked"):
                 main(args+["--execute"])
+
+
+    def test_new_short_point_requires_position_sample_after_generation(self):
+        self.enter()
+        for stage in ("ALIGN_YAW","ASCEND","TRANSIT","DESCEND","P1"):
+            self.tick(next_requested=True)
+            self.reach(stage)
+        for _ in range(12):
+            self.tick()
+        self.leader=replace(self.leader,position_m=Vector3(.01,0,1))
+        self.tick()
+        first=self.nav.navigation_point
+        generation=self.nav.point_generation
+        old_stamp=self.now
+        self.assertLess(math.dist(first.as_tuple(),self.follower.position_m.as_tuple()),
+                        self.nav.point_tolerance_m)
+        self.leader=replace(self.leader,position_m=Vector3(.5,0,1))
+        self.now+=50_000_000
+        self.nav.update(self.leader,self.follower,self.fb(True),now_ns=self.now,
+                        follower_sample_ns=old_stamp)
+        self.assertEqual(self.nav.navigation_point,first)
+        self.assertEqual(self.nav.point_generation,generation)
+        self.tick(follow=False)
+        self.assertEqual(self.nav.point_generation,generation+1)
+
+    def test_ground_endpoint_math_uses_measured_leader_pose(self):
+        leader=replace(self.leader,position_m=Vector3(.2,.3,.1),yaw_rad=math.pi/2)
+        follower=replace(self.follower,position_m=Vector3(-.5,-.6,.1))
+        endpoints=dict(preview_ground_endpoints(self.plan,leader,follower))
+        self.assertEqual(tuple(endpoints),("ASCEND","TRANSIT","DESCEND","P1"))
+        for stage, expected in (("ASCEND",(-.5,-.6,1.1)),
+                                ("TRANSIT",(.2,1.3,1.1)),
+                                ("DESCEND",(.2,1.3,.6)),
+                                ("P1",(-.8,1.3,.6))):
+            for a,b in zip(endpoints[stage].world_position_m.as_tuple(),expected):
+                self.assertAlmostEqual(a,b)
 
 
 if __name__=="__main__":
