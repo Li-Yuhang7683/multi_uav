@@ -9,7 +9,7 @@
             "enabled": true,
             "sys_id": 4,
             "comp_id": 1,
-            "ip": "192.168.31.216",
+            "ip": "192.168.31.28",
             "remote_port": 14550,
             "local_port": 14551
         },
@@ -18,7 +18,7 @@
             "enabled": true,
             "sys_id": 5,
             "comp_id": 1,
-            "ip": "192.168.31.207",
+            "ip": "192.168.31.42",
             "remote_port": 14550,
             "local_port": 14552
         }
