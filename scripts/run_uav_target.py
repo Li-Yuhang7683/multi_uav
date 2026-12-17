@@ -35,9 +35,10 @@ HANDOVER_VERIFIED = {
     "body_5": True,
 }
 
-ENDPOINTS = {
-    "body_4": ("192.168.31.216", 14551, 4),
-    "body_5": ("192.168.31.207", 14552, 5),
+# Known aircraft identity and port assignments; IPs come from vehicles.json.
+EXPECTED_ENDPOINTS = {
+    "body_4": (14551, 4),
+    "body_5": (14552, 5),
 }
 YAW_MISSION_INTEGRATION_VERIFIED = True
 
@@ -46,10 +47,10 @@ from pymavlink.dialects.v20 import common as mav
 from state.yaw_state import read_yaw_feedback
 
 
-def make_single_config(path, name):
+def make_single_config(path, name, *, source_path="config/vehicles.json"):
 
     config = json.loads(
-        Path("config/vehicles.json").read_text()
+        Path(source_path).read_text(encoding="utf-8")
     )
 
     selected = [
@@ -62,7 +63,25 @@ def make_single_config(path, name):
 
     config["vehicles"] = selected
 
-    path.write_text(json.dumps(config, indent=4))
+    path.write_text(json.dumps(config, indent=4), encoding="utf-8")
+    return config
+
+
+def verify_vehicle_endpoint(fleet, name, config):
+    """Check configured IPs and the original supported aircraft identities."""
+    local_port, sys_id = EXPECTED_ENDPOINTS[name]
+    vehicle, = config["vehicles"]
+    client = fleet.get_client(name)
+    if (
+        tuple(fleet.vehicle_names) != (name,)
+        or vehicle["name"] != name
+        or client.local_address != (config["ground_ip"], local_port)
+        or client.remote_address != (vehicle["ip"], 14550)
+        or client.target_system_id != sys_id
+        or client.target_component_id != 1
+    ):
+        raise RuntimeError("Unexpected vehicle endpoint")
+    return client
 
 
 def wait_ready(name,
@@ -202,7 +221,7 @@ def parse_args():
 
     parser.add_argument(
         "--vehicle",
-        choices=tuple(ENDPOINTS),
+        choices=tuple(EXPECTED_ENDPOINTS),
         required=True,
     )
 
@@ -257,7 +276,6 @@ def main():
     args = parse_args()
 
     name = args.vehicle
-    ip, local_port, sys_id = ENDPOINTS[name]
 
     handover_verified = HANDOVER_VERIFIED[name]
 
@@ -335,23 +353,10 @@ def main():
 
         config_path = Path(tmp) / "vehicles.json"
 
-        make_single_config(config_path, name)
+        config = make_single_config(config_path, name)
 
         fleet = FleetManager(str(config_path))
-        client = fleet.get_client(name)
-
-        if (
-            tuple(fleet.vehicle_names) != (name,)
-            or client.local_address != (
-                "192.168.31.23", local_port
-            )
-            or client.remote_address != (
-                ip, 14550
-            )
-            or client.target_system_id != sys_id
-            or client.target_component_id != 1
-        ):
-            raise RuntimeError("Unexpected vehicle endpoint")
+        client = verify_vehicle_endpoint(fleet, name, config)
 
         world_manager = WorldStateManager(
             StateManager(fleet),

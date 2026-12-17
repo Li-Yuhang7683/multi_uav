@@ -32,6 +32,7 @@ CASES = (
     "scripts/test_waypoint_session.py",
     "scripts/test_yaw_waypoint_session.py",
     "scripts/test_feedback_hold.py",
+    "tests/test_uav_target_endpoints.py",
 )
 
 
