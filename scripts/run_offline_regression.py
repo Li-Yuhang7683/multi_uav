@@ -27,6 +27,7 @@ CASES = (
     "tests/test_relative_preview.py",
     "tests/test_relative_rehearsal.py",
     "tests/test_relative_simulation.py",
+    "tests/test_relative_ground_preview.py",
     "scripts/test_point_navigator.py",
     "scripts/test_waypoint_session.py",
     "scripts/test_yaw_waypoint_session.py",
