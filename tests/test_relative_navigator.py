@@ -14,7 +14,10 @@ from safety.target_guard import FlightBounds,TargetGuard
 from state.coordinate_transform import CoordinateTransform
 from state.vehicle_state import Vector3
 from state.yaw_state import yaw_error
-from scripts.run_uav_relative_target import main, leader_reference_ready, preview_ground_endpoints
+from scripts.run_uav_relative_target import (
+    main, leader_reference_ready, preview_ground_endpoints, parse_args,
+    validate_execution_request, check_trial_endpoints,
+)
 
 
 class RelativeNavigatorTests(unittest.TestCase):
@@ -281,6 +284,37 @@ class RelativeNavigatorTests(unittest.TestCase):
                                 ("P1",(-.8,1.3,.6))):
             for a,b in zip(endpoints[stage].world_position_m.as_tuple(),expected):
                 self.assertAlmostEqual(a,b)
+
+
+    def test_first_flight_test_explicit_and_narrow(self):
+        args=["--leader","body_5","--follower","body_4","--leader-on-ground",
+              "--upper-height","1.3","--first-xy",".5","0","--lower-height",".5",
+              "--yaw-deg","90","--speed",".3","--yaw-rate","20",
+              "--tolerance",".05",".03","5","--feedback-age-ms","200",
+              "--heading-confirmed"]
+        with patch("scripts.run_uav_relative_target.execute_session") as execute, \
+             patch("communication.fleet_manager.FleetManager.open",side_effect=AssertionError("No UDP")):
+            main(args+["--flight-test"])
+            execute.assert_called_once()
+            self.assertTrue(execute.call_args.args[5].flight_test)
+            self.assertFalse(execute.call_args.args[5].execute)
+            self.assertAlmostEqual(execute.call_args.args[3].bounds.safe_maximum.z,1.95)
+            with self.assertRaisesRegex(RuntimeError,"transmission locked"):
+                main(args+["--execute"])
+        parsed=parse_args(args+["--flight-test"])
+        for field,value in (("leader_on_ground",False),("heading_confirmed",False),
+                            ("waypoint",[[0,0,.5,0]]),("feedback_age_ms",3000),
+                            ("speed",.31),("yaw_rate",31)):
+            invalid=SimpleNamespace(**vars(parsed))
+            setattr(invalid,field,value)
+            with self.subTest(field=field), self.assertRaises((ValueError,RuntimeError)):
+                validate_execution_request(invalid)
+
+    def test_trial_endpoints_rechecked_from_current_pose(self):
+        check_trial_endpoints(self.plan,self.leader,self.follower,self.guard)
+        leader=replace(self.leader,position_m=Vector3(0,0,9.5))
+        with self.assertRaisesRegex(RuntimeError,"ASCEND"):
+            check_trial_endpoints(self.plan,leader,self.follower,self.guard)
 
 
 if __name__=="__main__":

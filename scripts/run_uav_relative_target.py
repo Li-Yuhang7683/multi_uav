@@ -1,8 +1,8 @@
-"""Dual-aircraft relative navigation entry; real TX locked pending integration review.
+"""Dual-aircraft relative navigation entry.
 
-Default mode validates the plan and constructs the real components without
-opening sockets. The same runtime path is available for future reviewed
-execution; no new flight parameters or verification flags are assumed.
+Default mode opens no sockets. General execution remains locked. An explicit,
+operator-supervised ground-leader first-flight test uses the actual follower
+session without asserting that relative flight or handover has been validated.
 """
 import argparse
 import json
@@ -51,6 +51,8 @@ def parse_args(argv=None):
     p.add_argument("--heading-confirmed", action="store_true")
     mode = p.add_mutually_exclusive_group()
     mode.add_argument("--execute", action="store_true")
+    mode.add_argument("--flight-test", action="store_true",
+                      help="Explicit first-flight test: disarmed ground leader, follower only")
     mode.add_argument("--check-ground", action="store_true",
                       help="Read actual disarmed poses and inspect planned endpoints; no setpoints")
     return p.parse_args(argv)
@@ -146,9 +148,29 @@ def leader_reference_ready(feedback, *, on_ground):
             and feedback.main_mode == 3)
 
 
-def execute_session(fleet, world, plan, guard, verified, args, limits):
-    if not RELATIVE_EXECUTION_VERIFIED:
+def validate_execution_request(args):
+    """Separate a narrow, explicit trial from general verified execution."""
+    if args.execute and not RELATIVE_EXECUTION_VERIFIED:
         raise RuntimeError("Relative flight transmission locked pending integration review")
+    if args.flight_test:
+        if not args.leader_on_ground or args.waypoint:
+            raise RuntimeError("First flight test requires ground leader and initial four stages only")
+        if not args.heading_confirmed:
+            raise RuntimeError("Manual heading confirmation required for flight test")
+        if (args.feedback_age_ms is None or not math.isfinite(args.feedback_age_ms)
+                or not 0 < args.feedback_age_ms <= 200):
+            raise ValueError("First flight test requires explicit feedback age in (0, 200] ms")
+        if (args.speed is None or not math.isfinite(args.speed)
+                or not 0 < args.speed <= .3
+                or args.yaw_rate is None or not math.isfinite(args.yaw_rate)
+                or not 0 < args.yaw_rate <= 30):
+            raise ValueError("First flight test requires explicit speed <= 0.3 m/s and yaw rate <= 30 deg/s")
+
+
+def execute_session(fleet, world, plan, guard, verified, args, limits):
+    validate_execution_request(args)
+    if not (args.execute or args.flight_test):
+        raise RuntimeError("Explicit execution request required")
     if not (args.heading_confirmed and verified is True and sys.stdin.isatty()
             and all(HANDOVER_VERIFIED.get(n) is True for n in fleet.vehicle_names)):
         raise RuntimeError("Original flight authorization requirements not met")
@@ -159,7 +181,12 @@ def execute_session(fleet, world, plan, guard, verified, args, limits):
                             client.send_local_position_target,limits)
     fleet.open()
     try:
-        prepare_pair(world,fleet,plan,monitor,args.feedback_age_ms)
+        prepared = prepare_pair(world,fleet,plan,monitor,args.feedback_age_ms)
+        if args.flight_test:
+            # Recheck the exact current leader geometry before asking for takeoff.
+            leader_ground, follower_ground = prepared[0][0], prepared[1][0]
+            check_trial_endpoints(plan,leader_ground,follower_ground,guard)
+            print("[TEST] Unvalidated relative flight candidate; pilot retains RC control")
         if args.leader_on_ground:
             print("[ACTION] Keep leader powered and disarmed; establish follower Position hover")
         else:
@@ -180,8 +207,13 @@ def execute_session(fleet, world, plan, guard, verified, args, limits):
                 raise RuntimeError("Leader must stay in Position before entry")
             if (leader_reference_ready(lf,on_ground=args.leader_on_ground)
                     and hover.update(fs,ff,fc,guard.check_target(fs.world.position),now_ns=now)):
+                if args.flight_test:
+                    check_trial_endpoints(plan,leader,follower,guard)
+                    if leader.position_m.z + plan.upper_height_m <= follower.position_m.z:
+                        raise RuntimeError("Requested ascent endpoint is not above current hover")
                 auth = evaluate_flight_authorization(fs,ff,fc,guard.check_target(fs.world.position),
-                    verified,heading_confirmed=args.heading_confirmed,manual_authorized=args.execute,
+                    verified,heading_confirmed=args.heading_confirmed,
+                    manual_authorized=args.execute or args.flight_test,
                     reset_monitor_verified=RESET_INTERLOCK_TESTED,
                     handover_verified=HANDOVER_VERIFIED[plan.follower_vehicle_id],stable_hover=True)
                 nav.start(leader,follower,ff,auth,now_ns=now,
@@ -229,6 +261,8 @@ def execute_session(fleet, world, plan, guard, verified, args, limits):
                       flush=True)
                 next_report = now+1_000_000_000
         print("Session result:",nav.reason)
+        if nav.reason not in ("MODE_EXIT","OPERATOR_STOP"):
+            raise RuntimeError("Relative session ended: "+nav.reason)
     finally:
         nav.stop()
         fleet.close()
@@ -255,6 +289,13 @@ def preview_ground_endpoints(plan, leader, follower):
             horizontal=HorizontalOffset(point.forward_m,point.left_m),
             relative_height_m=point.up_m)))
     return tuple(result)
+
+
+def check_trial_endpoints(plan, leader, follower, guard):
+    for stage,target in preview_ground_endpoints(plan,leader,follower):
+        result = guard.check_target(target.world_position_m)
+        if not result.accepted:
+            raise RuntimeError(stage+": "+"|".join(result.reasons))
 
 
 def check_ground(fleet, world, plan, guard, age_ms):
@@ -290,8 +331,7 @@ def check_ground(fleet, world, plan, guard, age_ms):
 def main(argv=None):
     args = parse_args(argv)
     plan = make_plan(args)
-    if args.execute and not RELATIVE_EXECUTION_VERIFIED:
-        raise RuntimeError("Relative flight transmission locked pending integration review")
+    validate_execution_request(args)
     bounds,verified = load_flight_bounds()
     guard = TargetGuard(bounds)
     with tempfile.TemporaryDirectory() as tmp:
@@ -318,7 +358,7 @@ def main(argv=None):
                 raise ValueError("Explicit feedback age required for ground check")
             check_ground(fleet,world,plan,guard,args.feedback_age_ms)
             return
-        if not args.execute:
+        if not (args.execute or args.flight_test):
             print("[PASS] Relative mission configuration loaded; no UDP opened")
             print("[LOCKED] Real relative execution pending integration review")
             return
@@ -328,6 +368,8 @@ def main(argv=None):
             raise ValueError("Explicit reference limits and feedback age required")
         xy,z,yaw=args.tolerance
         limits=RelativeLimits(args.speed,math.radians(args.yaw_rate),xy,z,math.radians(yaw))
+        if args.flight_test:
+            print("[TEST] Ground leader only; relative flight not verified")
         execute_session(fleet,world,plan,guard,verified,args,limits)
 
 
