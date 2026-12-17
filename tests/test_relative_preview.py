@@ -9,7 +9,9 @@ from localization.configuration import LocalizationCatalog
 from vehicles.profiles import VehicleProfile, VehicleRegistry
 from formation.relative_task import RelativeTask, HorizontalOffset, RelativeWaypoint, RelativeWaypointTask
 from formation.relative_sequence import STAGES
-from formation.relative_preview import IllustrativePose, illustrate, illustrate_waypoints
+from formation.relative_preview import (
+    IllustrativePose, illustrate, illustrate_waypoints, illustrate_reference,
+)
 
 
 class RelativePreviewTests(unittest.TestCase):
@@ -148,6 +150,75 @@ class RelativePreviewTests(unittest.TestCase):
         result = illustrate_waypoints(swapped, self.follower, self.leader,
                                      self.catalog, self.registry)
         self.assert_vector(result[0].world_position_m, Vector3(13,24,29))
+
+
+    def test_reference_alignment_keeps_entry_position(self):
+        moved = replace(self.leader, position_m=Vector3(30,40,50), yaw_rad=0)
+        for leader, yaw in ((self.leader,105),(moved,15)):
+            result = illustrate_reference(leader,self.follower,
+                                          mode="ALIGN_YAW",relative_yaw_deg=15)
+            self.assert_vector(result.world_position_m, self.follower.position_m)
+            self.assertAlmostEqual(math.degrees(result.world_yaw_rad),yaw)
+
+    def test_reference_ascent_fixed_xy_relative_z(self):
+        moved = replace(self.leader, position_m=Vector3(30,40,50), yaw_rad=0)
+        for leader,z in ((self.leader,33),(moved,53)):
+            result = illustrate_reference(leader,self.follower,mode="ASCEND",
+                                          relative_yaw_deg=0,relative_height_m=3)
+            self.assert_vector(result.world_position_m,Vector3(12,24,z))
+            self.assertAlmostEqual(result.relative_position_m.z,3)
+
+    def test_reference_transit_relative_xy_fixed_world_height(self):
+        moved = replace(self.leader, position_m=Vector3(30,40,50), yaw_rad=0)
+        for leader,xyz in ((self.leader,(8,21,33)),(moved,(31,42,33))):
+            result = illustrate_reference(leader,self.follower,mode="TRANSIT",
+                                          relative_yaw_deg=0,
+                                          horizontal=HorizontalOffset(1,2),
+                                          held_world_height_m=33)
+            self.assert_vector(result.world_position_m,Vector3(*xyz))
+            self.assertAlmostEqual(result.relative_position_m.x,1)
+            self.assertAlmostEqual(result.relative_position_m.y,2)
+
+    def test_reference_xyz_keeps_relative_offsets_across_poses(self):
+        moved = replace(self.leader, position_m=Vector3(30,40,50),
+                        yaw_rad=math.radians(170))
+        for leader in (self.leader,moved):
+            for height in (-1,0,3):
+                result = illustrate_reference(leader,self.follower,mode="RELATIVE_XYZ",
+                                              relative_yaw_deg=20,
+                                              horizontal=HorizontalOffset(1,2),
+                                              relative_height_m=height)
+                self.assert_vector(result.relative_position_m,Vector3(1,2,height))
+                self.assertAlmostEqual(result.world_position_m.z,leader.position_m.z+height)
+                if leader is moved:
+                    self.assertAlmostEqual(math.degrees(result.world_yaw_rad),-170)
+        # Independent expected coordinates, not merely a round trip.
+        result = illustrate_reference(self.leader,self.follower,mode="RELATIVE_XYZ",
+                                      relative_yaw_deg=20,horizontal=HorizontalOffset(1,2),
+                                      relative_height_m=-1)
+        self.assert_vector(result.world_position_m,Vector3(8,21,29))
+
+    def test_reference_invalid_inputs_rejected(self):
+        for kwargs in (
+            dict(mode="UNKNOWN"),
+            dict(mode="ASCEND"),
+            dict(mode="ASCEND",relative_height_m=0),
+            dict(mode="ASCEND",relative_height_m=float("nan")),
+            dict(mode="ALIGN_YAW",held_world_height_m=3),
+            dict(mode="TRANSIT",horizontal=HorizontalOffset(1,2)),
+            dict(mode="TRANSIT",horizontal=HorizontalOffset(1,2),held_world_height_m=True),
+            dict(mode="RELATIVE_XYZ",horizontal=(1,2),relative_height_m=3),
+            dict(mode="RELATIVE_XYZ",horizontal=HorizontalOffset(1,2),relative_height_m=3,
+                 held_world_height_m=4),
+        ):
+            with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
+                illustrate_reference(self.leader,self.follower,relative_yaw_deg=0,**kwargs)
+        for entry in (replace(self.follower,frame_id="other"),
+                      replace(self.follower,vehicle_id="id-1")):
+            with self.assertRaises(ValueError):
+                illustrate_reference(self.leader,entry,mode="ALIGN_YAW",relative_yaw_deg=0)
+        with self.assertRaises(ValueError):
+            illustrate_reference(self.leader,self.follower,mode="ALIGN_YAW",relative_yaw_deg=181)
 
 
 if __name__ == "__main__":

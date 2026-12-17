@@ -8,7 +8,7 @@ import math
 from localization.models import finite_number, identifier
 from state.vehicle_state import Vector3
 from state.yaw_state import wrap_angle
-from .relative_task import RelativeTask, RelativeWaypointTask
+from .relative_task import RelativeTask, RelativeWaypointTask, HorizontalOffset
 from .relative_sequence import Stage
 
 
@@ -116,3 +116,61 @@ def illustrate_waypoints(task, leader, follower, localization, registry):
             index, relative, leader.to_world(relative),
             wrap_angle(leader.yaw_rad + math.radians(point.relative_yaw_deg))))
     return tuple(result)
+
+
+@dataclass(frozen=True)
+class ReferenceIllustration:
+    mode: str
+    world_position_m: Vector3
+    relative_position_m: Vector3
+    world_yaw_rad: float
+
+
+def illustrate_reference(leader, entry, *, mode, relative_yaw_deg,
+                         horizontal=None, relative_height_m=None,
+                         held_world_height_m=None):
+    """Display arithmetic for one supplied leader pose and one fixed entry pose.
+
+    No measurement acquisition, timing, motion, arrival or execution authority.
+    Caller explicitly supplies the hypothetical held world height; this function
+    never captures it, advances stages or decides what to hold at arrival.
+    """
+    if (not isinstance(leader, IllustrativePose)
+            or not isinstance(entry, IllustrativePose)
+            or leader.vehicle_id == entry.vehicle_id
+            or leader.frame_id != entry.frame_id):
+        raise ValueError("Illustration identity/frame mismatch")
+    if not finite_number(relative_yaw_deg) or not -180 <= relative_yaw_deg <= 180:
+        raise ValueError("Invalid relative yaw")
+    required = {
+        "ALIGN_YAW": (False, False, False),
+        "ASCEND": (False, True, False),
+        "TRANSIT": (True, False, True),
+        "RELATIVE_XYZ": (True, True, False),
+    }
+    provided = (horizontal is not None, relative_height_m is not None,
+                held_world_height_m is not None)
+    if not isinstance(mode, str) or mode not in required or provided != required[mode]:
+        raise ValueError("Invalid reference mode or inputs")
+    if horizontal is not None and not isinstance(horizontal, HorizontalOffset):
+        raise ValueError("Expected horizontal offset")
+    for value in (relative_height_m, held_world_height_m):
+        if value is not None and not finite_number(value):
+            raise ValueError("Invalid reference height")
+    if mode == "ALIGN_YAW":
+        position = entry.position_m
+    elif mode == "ASCEND":
+        if relative_height_m <= 0:
+            raise ValueError("Expected positive ascent height offset")
+        position = Vector3(entry.position_m.x, entry.position_m.y,
+                           leader.position_m.z + relative_height_m)
+    elif mode == "TRANSIT":
+        xy = leader.to_world(Vector3(horizontal.forward_m, horizontal.left_m, 0))
+        position = Vector3(xy.x, xy.y, held_world_height_m)
+    else:
+        position = leader.to_world(Vector3(horizontal.forward_m, horizontal.left_m,
+                                           relative_height_m))
+    position = _vector(position)
+    return ReferenceIllustration(
+        mode, position, leader.to_relative(position),
+        wrap_angle(leader.yaw_rad + math.radians(relative_yaw_deg)))
