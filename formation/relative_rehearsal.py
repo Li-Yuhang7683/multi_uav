@@ -279,3 +279,90 @@ class EntryCaptureReview:
         elif self._phase is EntryReviewPhase.WAIT_POSITION:
             self._phase = EntryReviewPhase.WAIT_PRESTREAM_REVIEW
         return self._phase
+
+
+class RelativeSessionRehearsal:
+    """Compose existing entry and mixed-reference reviews in one offline session.
+
+    All poses, flight feedback and arrival/prestream events are synthetic.
+    No real control ownership, acquisition, timers, transport or setpoints.
+    A stopped or faulted session cannot resume. Historical entry and review
+    remain readable, but never provide further previews after termination.
+    """
+
+    def __init__(self, plan, localization, registry):
+        self._capture = EntryCaptureReview(plan, localization, registry)
+        self._plan = plan
+        self._localization = localization
+        self._registry = registry
+        self._mission = None
+
+    @property
+    def phase(self):
+        return self._capture.phase
+
+    @property
+    def entry(self):
+        return self._capture.entry
+
+    @property
+    def reason(self):
+        return self._capture.reason
+
+    @property
+    def terminal(self):
+        return self._capture.terminal
+
+    @property
+    def review(self):
+        return None if self._mission is None else self._mission.review
+
+    def _sync_termination(self):
+        if self._mission is not None:
+            if self.phase is EntryReviewPhase.STOPPED:
+                self._mission.stop()
+            elif self.phase is EntryReviewPhase.FAULT:
+                self._mission.fault()
+
+    def observe_follower(self, pose, feedback):
+        phase = self._capture.observe(pose, feedback)
+        if phase is EntryReviewPhase.CAPTURED and self._mission is None:
+            try:
+                self._mission = MixedReferenceRehearsal(
+                    self._plan, self.entry, self._localization, self._registry)
+            except ValueError:
+                self._capture._end(EntryReviewPhase.FAULT, "MOCK_MISSION_INIT_FAILED")
+                raise
+        self._sync_termination()
+        return self.phase
+
+    def mark_mock_prestream_ready(self):
+        return self._capture.mark_mock_prestream_ready()
+
+    def _require_mission(self):
+        if self.phase is not EntryReviewPhase.CAPTURED or self._mission is None:
+            raise ValueError("No active synthetic relative session")
+        return self._mission
+
+    def confirm(self, expected_stage):
+        return self._require_mission().confirm(expected_stage)
+
+    def record_mock_arrival(self, expected_stage, *, ascent_world_height_m=None):
+        return self._require_mission().record_mock_arrival(
+            expected_stage, ascent_world_height_m=ascent_world_height_m)
+
+    def preview(self, leader):
+        if self.phase is not EntryReviewPhase.CAPTURED:
+            return None
+        mission = self._require_mission()
+        try:
+            return mission.preview(leader)
+        except ValueError:
+            self._capture._end(EntryReviewPhase.FAULT, "MOCK_LEADER_REFERENCE_INVALID")
+            self._sync_termination()
+            raise
+
+    def stop(self):
+        self._capture.stop()
+        self._sync_termination()
+        return self.phase

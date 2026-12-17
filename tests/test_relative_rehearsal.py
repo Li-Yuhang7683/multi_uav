@@ -7,7 +7,7 @@ from localization.models import LocalizationObservation
 
 from formation.relative_rehearsal import (
     OfflineRehearsal, MockOutcome, MixedReferenceRehearsal,
-    EntryCaptureReview, EntryReviewPhase,
+    EntryCaptureReview, EntryReviewPhase, RelativeSessionRehearsal,
 )
 from controller.flight_feedback import FlightFeedback
 from formation.relative_sequence import STAGES, Stage, ReviewStatus, MixedReviewStatus
@@ -397,6 +397,134 @@ class MixedReferenceRehearsalTests(unittest.TestCase):
             self.assertEqual(review.entry,original)
             with self.assertRaises(ValueError):
                 review.mark_mock_prestream_ready()
+
+
+    def session_review(self):
+        return RelativeSessionRehearsal(self.plan,self.catalog,self.registry)
+
+    def captured_session(self):
+        session = self.session_review()
+        session.observe_follower(self.entry,self.mock_flight())
+        session.mark_mock_prestream_ready()
+        captured = replace(self.entry,position_m=Vector3(14,26,31))
+        session.observe_follower(captured,self.mock_flight(6))
+        return session
+
+    def test_session_no_task_before_entry(self):
+        session = self.session_review()
+        self.assertIsNone(session.review)
+        for _ in range(3):
+            self.assertIsNone(session.preview(self.leader))
+            with self.assertRaises(ValueError):
+                session.confirm("ALIGN_YAW")
+            with self.assertRaises(ValueError):
+                session.record_mock_arrival("ALIGN_YAW")
+            if session.phase is EntryReviewPhase.WAIT_POSITION:
+                session.observe_follower(self.entry,self.mock_flight())
+            elif session.phase is EntryReviewPhase.WAIT_PRESTREAM_REVIEW:
+                session.mark_mock_prestream_ready()
+        self.assertIs(session.phase,EntryReviewPhase.WAIT_OFFBOARD)
+        self.assertIsNone(session.entry)
+        self.assertIsNone(session.review)
+
+    def test_session_full_manual_sequence_and_final_hold(self):
+        session = self.captured_session()
+        captured = session.entry
+        self.assertIs(session.phase,EntryReviewPhase.CAPTURED)
+        self.assertIsNone(session.preview(self.leader))
+        session.confirm("ALIGN_YAW")
+        self.assert_xyz(session.preview(self.leader),(14,26,31))
+        session.observe_follower(self.entry,self.mock_flight(6))
+        session.record_mock_arrival("ALIGN_YAW")
+        self.assert_xyz(session.preview(self.moved),(14,26,31))
+        session.confirm("ASCEND")
+        self.assert_xyz(session.preview(self.leader),(14,26,33))
+        session.record_mock_arrival("ASCEND",ascent_world_height_m=33.25)
+        session.confirm("TRANSIT")
+        self.assert_xyz(session.preview(self.moved),(31,42,33.25))
+        session.record_mock_arrival("TRANSIT")
+        session.confirm("DESCEND")
+        self.assert_xyz(session.preview(self.leader),(8,21,31))
+        session.record_mock_arrival("DESCEND")
+        session.confirm("P1")
+        session.record_mock_arrival("P1")
+        self.assertEqual(session.review.next_stage,"P2")
+        self.assert_xyz(session.preview(self.moved),(33,38,54))
+        self.assert_xyz(session.preview(self.leader),(12,23,34))
+        session.confirm("P2")
+        session.record_mock_arrival("P2")
+        self.assertIs(session.review.status,MixedReviewStatus.FINAL_HOLD)
+        self.assert_xyz(session.preview(self.moved),(29,42,49))
+        self.assertEqual(session.entry,captured)
+        with self.assertRaises(ValueError):
+            session.confirm("P1")
+
+    def test_session_exit_stop_and_invalid_feedback_terminate_both_reviews(self):
+        for action in ("exit","stop","feedback_fault"):
+            for end in ("ALIGN_YAW","ASCEND","TRANSIT","DESCEND","P1","P2"):
+                for arrived in (False,True):
+                    session = self.captured_session()
+                    for stage in ("ALIGN_YAW","ASCEND","TRANSIT","DESCEND","P1","P2"):
+                        session.confirm(stage)
+                        if stage == end and not arrived:
+                            break
+                        if stage == "ASCEND":
+                            session.record_mock_arrival(stage,ascent_world_height_m=33.25)
+                        else:
+                            session.record_mock_arrival(stage)
+                        if stage == end:
+                            break
+                    if action == "exit":
+                        session.observe_follower(self.entry,self.mock_flight(3))
+                    elif action == "stop":
+                        session.stop()
+                    else:
+                        session.observe_follower(self.entry,self.mock_flight(6,heartbeat_fresh=False))
+                    expected = (EntryReviewPhase.FAULT if action == "feedback_fault"
+                                else EntryReviewPhase.STOPPED)
+                    self.assertIs(session.phase,expected)
+                    self.assertTrue(session.review.terminal)
+                    self.assertIsNone(session.preview(self.leader))
+                    captured,reason = session.entry,session.reason
+                    session.observe_follower(self.entry,self.mock_flight(6))
+                    session.stop()
+                    self.assertEqual(session.entry,captured)
+                    self.assertEqual(session.reason,reason)
+                    with self.assertRaises(ValueError):
+                        session.confirm(end)
+                    with self.assertRaises(ValueError):
+                        session.record_mock_arrival(end)
+
+    def test_session_wrong_leader_reference_latches_fault(self):
+        session = self.captured_session()
+        session.confirm("ALIGN_YAW")
+        with self.assertRaises(ValueError):
+            session.preview(self.entry)
+        self.assertIs(session.phase,EntryReviewPhase.FAULT)
+        self.assertIs(session.review.status,MixedReviewStatus.FAULT)
+        self.assertEqual(session.reason,"MOCK_LEADER_REFERENCE_INVALID")
+        self.assertIsNone(session.preview(self.leader))
+        session.observe_follower(self.entry,self.mock_flight(6))
+        with self.assertRaises(ValueError):
+            session.confirm("ASCEND")
+
+    def test_session_early_offboard_and_stop_before_capture(self):
+        for action in ("early","stop"):
+            session = self.session_review()
+            if action == "early":
+                session.observe_follower(self.entry,self.mock_flight(6))
+                self.assertIs(session.phase,EntryReviewPhase.FAULT)
+            else:
+                session.stop()
+                self.assertIs(session.phase,EntryReviewPhase.STOPPED)
+            self.assertIsNone(session.entry)
+            self.assertIsNone(session.review)
+            self.assertIsNone(session.preview(self.leader))
+            session.observe_follower(self.entry,self.mock_flight())
+            with self.assertRaises(ValueError):
+                session.mark_mock_prestream_ready()
+            with self.assertRaises(ValueError):
+                session.confirm("ALIGN_YAW")
 
 
 if __name__ == "__main__":
