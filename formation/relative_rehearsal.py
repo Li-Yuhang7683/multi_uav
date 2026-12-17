@@ -7,6 +7,7 @@ from localization.models import finite_number
 from state.yaw_state import yaw_error, world_to_local_yaw
 from state.coordinate_transform import CoordinateTransform
 from controller.flight_feedback import FlightFeedback
+from controller.setpoint_streamer import SetpointStreamer
 
 from .relative_preview import IllustrativePose, illustrate, illustrate_reference
 from .relative_sequence import SequenceReview, ReviewStatus, MixedSequenceReview
@@ -424,7 +425,129 @@ class RelativeSessionRehearsal:
             and vertical <= vertical_tolerance_m
             and abs(heading) <= yaw_tolerance_rad)
 
+    def fault(self, reason):
+        self._capture._end(EntryReviewPhase.FAULT, reason)
+        self._sync_termination()
+        return self.phase
+
     def stop(self):
         self._capture.stop()
         self._sync_termination()
         return self.phase
+
+
+class RelativeStreamRehearsal:
+    """Single memory-only integration harness, not a flight controller.
+
+    Owns the existing synthetic session and the actual scheduling primitive.
+    The only sender is an internal list recorder. All inputs and clock values
+    are synthetic, including the injected send result. No live transport,
+    flight authorization, feedback acquisition or reference shaping.
+    """
+
+    def __init__(self, plan, localization, registry, *, follower_transform):
+        if not isinstance(follower_transform, CoordinateTransform):
+            raise ValueError("Expected illustrative follower transform")
+        self._session = RelativeSessionRehearsal(plan, localization, registry)
+        self._transform = follower_transform
+        self._records = []
+        self._now_ns = None
+        self._mock_tx_ok = True
+        self._streamer = SetpointStreamer(self._record)
+
+    def _record(self, x, y, z, *, yaw):
+        if not self._mock_tx_ok:
+            return False
+        self._records.append((self._now_ns, x, y, z, yaw))
+        return True
+
+    @property
+    def records(self):
+        return tuple(self._records)
+
+    @property
+    def phase(self):
+        return self._session.phase
+
+    @property
+    def entry(self):
+        return self._session.entry
+
+    @property
+    def review(self):
+        return self._session.review
+
+    @property
+    def reason(self):
+        return self._session.reason
+
+    @property
+    def terminal(self):
+        return self._session.terminal
+
+    def statistics(self):
+        return self._streamer.get_statistics()
+
+    def stop(self):
+        self._session.stop()
+        self._streamer.stop()
+        return self.phase
+
+    def _fault(self, reason):
+        self._session.fault(reason)
+        self._streamer.stop()
+        return False
+
+    def confirm(self, expected_stage):
+        return self._session.confirm(expected_stage)
+
+    def record_mock_arrival(self, expected_stage, *, ascent_world_height_m=None):
+        return self._session.record_mock_arrival(
+            expected_stage, ascent_world_height_m=ascent_world_height_m)
+
+    def _local_pose(self, pose):
+        return (self._transform.world_to_local_position(pose.position_m),
+                world_to_local_yaw(self._transform, pose.yaw_rad))
+
+    def tick(self, leader, follower, feedback, *, now_ns, mock_tx_ok=True):
+        """One synthetic observation, at most one successful memory record."""
+        if self.terminal:
+            return False
+        if (type(now_ns) is not int or now_ns < 0
+                or (self._now_ns is not None and now_ns < self._now_ns)):
+            return self._fault("MOCK_CLOCK_INVALID")
+        if type(mock_tx_ok) is not bool:
+            return self._fault("MOCK_TX_INPUT_INVALID")
+        self._now_ns = now_ns
+        self._mock_tx_ok = mock_tx_ok
+
+        # Do not capture entry after an expired prestream.
+        if (self.phase is EntryReviewPhase.WAIT_OFFBOARD
+                and not self._streamer.prestream_confirmed(now_ns)):
+            return self._fault("MOCK_PRESTREAM_LOST")
+        try:
+            self._session.observe_follower(follower, feedback)
+            if self.terminal:
+                self._streamer.stop()
+                return False
+            if not self._streamer.started:
+                self._streamer.start(now_ns)
+            if self.phase is EntryReviewPhase.CAPTURED:
+                reference = self._session.preview_local(
+                    leader, follower_transform=self._transform)
+                if reference is None:
+                    reference = self._local_pose(self.entry)
+            else:
+                # Preview only: follow the supplied Position observation
+                # until confirmed Offboard; do not latch an early entry pose.
+                reference = self._local_pose(follower)
+            pos, yaw = reference
+            sent = self._streamer.tick(pos, now_ns=now_ns, yaw=yaw)
+            if self._streamer.failed:
+                return self._fault(self._streamer.reason)
+            if (self.phase is EntryReviewPhase.WAIT_PRESTREAM_REVIEW
+                    and self._streamer.prestream_confirmed(now_ns)):
+                self._session.mark_mock_prestream_ready()
+            return sent
+        except (ValueError, RuntimeError, OverflowError):
+            return self._fault("MOCK_REFERENCE_OR_SESSION_ERROR")

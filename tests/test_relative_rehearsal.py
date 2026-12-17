@@ -8,6 +8,7 @@ from localization.models import LocalizationObservation
 from formation.relative_rehearsal import (
     OfflineRehearsal, MockOutcome, MixedReferenceRehearsal,
     EntryCaptureReview, EntryReviewPhase, RelativeSessionRehearsal,
+    RelativeStreamRehearsal,
 )
 from controller.flight_feedback import FlightFeedback
 from controller.setpoint_streamer import SetpointStreamer
@@ -731,6 +732,131 @@ class MixedReferenceRehearsalTests(unittest.TestCase):
             self.assertIs(session.review.status,MixedReviewStatus.REVIEWING)
             # Sender failure is demonstrated, not yet wired to session ownership.
             streamer.stop()
+
+
+    def stream_review(self):
+        return RelativeStreamRehearsal(
+            self.plan,self.catalog,self.registry,
+            follower_transform=CoordinateTransform(math.pi/2,Vector3(1,2,3)))
+
+    def prestream_review(self):
+        stream = self.stream_review()
+        for i in range(31):
+            now = 1_000_000_000+i*50_000_000
+            follower = replace(self.entry,position_m=Vector3(12+i/30,24,29))
+            self.assertTrue(stream.tick(self.leader,follower,self.mock_flight(),now_ns=now))
+            self.assertIsNone(stream.entry)
+            if i < 30:
+                self.assertIs(stream.phase,EntryReviewPhase.WAIT_PRESTREAM_REVIEW)
+        self.assertIs(stream.phase,EntryReviewPhase.WAIT_OFFBOARD)
+        self.assertEqual(len(stream.records),31)
+        return stream,now
+
+    def captured_stream_review(self):
+        stream,now = self.prestream_review()
+        captured = replace(self.entry,position_m=Vector3(14,26,31),yaw_rad=.3)
+        now += 50_000_000
+        self.assertTrue(stream.tick(self.leader,captured,self.mock_flight(6),now_ns=now))
+        self.assertIs(stream.phase,EntryReviewPhase.CAPTURED)
+        self.assertEqual(stream.entry,captured)
+        return stream,now
+
+    def assert_record(self, stream, xyz, yaw_deg):
+        for actual,expected in zip(stream.records[-1][1:4],xyz):
+            self.assertAlmostEqual(actual,expected)
+        self.assertAlmostEqual(math.degrees(stream.records[-1][4]),yaw_deg)
+
+    def test_stream_session_prestream_capture_and_initial_hold(self):
+        stream,now = self.captured_stream_review()
+        self.assert_record(stream,(24,13,-28),90-math.degrees(.3))
+        self.assertIsNone(stream.review.reference_mode)
+        self.assertAlmostEqual(stream.records[0][2],22)
+        self.assertAlmostEqual(stream.records[0][3],11)
+        self.assertAlmostEqual(stream.records[30][3],12)
+        now += 50_000_000
+        self.assertTrue(stream.tick(self.moved,self.entry,self.mock_flight(6),now_ns=now))
+        self.assert_record(stream,(24,13,-28),90-math.degrees(.3))
+        self.assertFalse(stream.tick(self.moved,self.entry,self.mock_flight(6),now_ns=now+1_000_000))
+        stream.confirm("ALIGN_YAW")
+        self.assertTrue(stream.tick(self.moved,self.entry,self.mock_flight(6),now_ns=now+50_000_000))
+        self.assert_record(stream,(24,13,-28),75)
+        self.assertEqual(stream.statistics()["max_gap_ms"],50)
+        stream.stop()
+        self.assertFalse(stream.statistics()["running"])
+
+    def test_stream_session_full_manual_sequence_and_mode_exit(self):
+        stream,now = self.captured_stream_review()
+        for stage,leader,xyz,yaw in (
+            ("ALIGN_YAW",self.leader,(24,13,-28),-15),
+            ("ASCEND",self.leader,(24,13,-30),-15),
+            ("TRANSIT",self.moved,(40,30,-30.25),75),
+            ("DESCEND",self.leader,(19,7,-28),-15),
+            ("P1",self.leader,(21,11,-31),-20),
+            ("P2",self.moved,(40,28,-46),120),
+        ):
+            stream.confirm(stage)
+            now += 50_000_000
+            self.assertTrue(stream.tick(leader,self.entry,self.mock_flight(6),now_ns=now))
+            self.assert_record(stream,xyz,yaw)
+            if stage=="ASCEND":
+                stream.record_mock_arrival(stage,ascent_world_height_m=33.25)
+            else:
+                stream.record_mock_arrival(stage)
+            now += 50_000_000
+            self.assertTrue(stream.tick(leader,self.entry,self.mock_flight(6),now_ns=now))
+            self.assertEqual(stream.review.active_stage,stage)
+        self.assertIs(stream.review.status,MixedReviewStatus.FINAL_HOLD)
+        now += 50_000_000
+        self.assertTrue(stream.tick(self.leader,self.entry,self.mock_flight(6),now_ns=now))
+        self.assert_record(stream,(17,7,-26),30)
+        count=len(stream.records)
+        self.assertFalse(stream.tick(self.leader,self.entry,self.mock_flight(3),now_ns=now+50_000_000))
+        self.assertEqual(stream.reason,"MODE_EXIT")
+        self.assertTrue(stream.terminal)
+        self.assertTrue(stream.review.terminal)
+        self.assertFalse(stream.statistics()["running"])
+        self.assertFalse(stream.tick(self.leader,self.entry,self.mock_flight(6),now_ns=now+100_000_000))
+        self.assertEqual(len(stream.records),count)
+
+    def test_stream_session_fault_stops_recording_and_task(self):
+        for fault in ("TX_FAILED","SEND_GAP_TIMEOUT","feedback","leader","clock","stop"):
+            with self.subTest(fault=fault):
+                stream,now = self.captured_stream_review()
+                stream.confirm("ALIGN_YAW")
+                count = len(stream.records)
+                if fault == "stop":
+                    stream.stop()
+                else:
+                    self.assertFalse(stream.tick(
+                        self.entry if fault=="leader" else self.leader,
+                        self.entry,
+                        self.mock_flight(6,heartbeat_fresh=False) if fault=="feedback" else self.mock_flight(6),
+                        now_ns=now+({"SEND_GAP_TIMEOUT":201_000_000,"clock":-1}.get(fault,50_000_000)),
+                        mock_tx_ok=fault!="TX_FAILED"))
+                self.assertTrue(stream.terminal)
+                self.assertTrue(stream.review.terminal)
+                self.assertFalse(stream.statistics()["running"])
+                self.assertEqual(len(stream.records),count)
+                if fault in ("TX_FAILED","SEND_GAP_TIMEOUT"):
+                    self.assertEqual(stream.reason,fault)
+                self.assertFalse(stream.tick(self.leader,self.entry,self.mock_flight(6),now_ns=now+300_000_000))
+                self.assertEqual(len(stream.records),count)
+                with self.assertRaises(ValueError):
+                    stream.confirm("ASCEND")
+
+    def test_stream_session_rejects_early_entry_or_expired_prestream(self):
+        stream = self.stream_review()
+        self.assertFalse(stream.tick(self.leader,self.entry,self.mock_flight(6),now_ns=1_000_000_000))
+        self.assertEqual(stream.reason,"UNEXPECTED_OFFBOARD")
+        self.assertIsNone(stream.entry)
+        self.assertEqual(len(stream.records),0)
+        stream,now = self.prestream_review()
+        count=len(stream.records)
+        self.assertFalse(stream.tick(self.leader,self.entry,self.mock_flight(6),now_ns=now+201_000_000))
+        self.assertEqual(stream.reason,"MOCK_PRESTREAM_LOST")
+        self.assertIsNone(stream.entry)
+        self.assertEqual(len(stream.records),count)
+        self.assertFalse(stream.statistics()["running"])
 
 
 if __name__ == "__main__":
