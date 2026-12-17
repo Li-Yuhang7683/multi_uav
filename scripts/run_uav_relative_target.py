@@ -17,7 +17,7 @@ from pymavlink.dialects.v20 import common as mav
 from communication.fleet_manager import FleetManager
 from controller.flight_feedback import read_flight_feedback
 from controller.hover_readiness import HoverReadiness
-from controller.relative_navigator import RelativeNavigator, RelativeLimits
+from controller.relative_navigator import RelativeNavigator, RelativeLimits, TARGET_UPDATE_HZ
 from formation.relative_preview import IllustrativePose
 from formation.relative_task import MixedReviewPlan, HorizontalOffset, RelativeWaypoint
 from safety.safety_monitor import SafetyMonitor
@@ -167,7 +167,10 @@ def execute_session(fleet, world, plan, guard, verified, args, limits):
         last_phase = None
         next_report = 0
         while not nav.terminated:
-            world.update_many(fleet.poll(timeout=.005))
+            # Poll feedback continuously, but do not sleep past the next
+            # 50 ms target/send deadline if there is no incoming telemetry.
+            until_send = max(0.0,(nav.streamer.next_send_ns-time.monotonic_ns())/1e9)
+            world.update_many(fleet.poll(timeout=min(.005,until_send)))
             now = time.monotonic_ns()
             (leader,ls,lf,lc),(follower,fs,ff,fc) = read_pair(
                 world,fleet,plan,monitor,now,args.feedback_age_ms)
@@ -190,7 +193,10 @@ def execute_session(fleet, world, plan, guard, verified, args, limits):
                 last_phase = nav.fsm.phase
             if now>=next_report:
                 print("Stage:",nav.sequence.active_stage,"Next:",nav.sequence.next_stage,
-                      "Within:",nav.within,"Target:",nav.target,flush=True)
+                      "Within:",nav.within,"Target:",nav.target,
+                      "Sent:",nav.streamer.sent_count,
+                      "MaxSendGapMs:",round(nav.streamer.get_statistics()["max_gap_ms"],3),
+                      flush=True)
                 next_report = now+1_000_000_000
         print("Session result:",nav.reason)
     finally:
@@ -214,6 +220,7 @@ def main(argv=None):
         if world.world_frame!="WORLD_FLU" or any(not world.has_calibration(n) for n in fleet.vehicle_names):
             raise RuntimeError("Both calibrated WORLD_FLU transforms required")
         print("Mission: RELATIVE_MULTI_TARGET")
+        print(f"Target update / setpoint stream: {TARGET_UPDATE_HZ:g} Hz nominal (50 ms)")
         print("Leader:",plan.leader_vehicle_id,"Follower:",plan.follower_vehicle_id)
         for name in fleet.vehicle_names:
             client = fleet.get_client(name)

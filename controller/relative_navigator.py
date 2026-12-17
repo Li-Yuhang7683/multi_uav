@@ -17,6 +17,9 @@ from state.vehicle_state import Vector3
 from state.yaw_state import wrap_angle, yaw_error, world_to_local_yaw
 
 
+TARGET_UPDATE_HZ = 20.0
+
+
 @dataclass(frozen=True)
 class RelativeLimits:
     """Explicit operator inputs; no new default flight parameters."""
@@ -49,7 +52,7 @@ class RelativeNavigator:
         self.guard = guard
         self.limits = limits
         self.fsm = OffboardStateMachine()
-        self.streamer = SetpointStreamer(sender)
+        self.streamer = SetpointStreamer(sender, frequency_hz=TARGET_UPDATE_HZ)
         self.sequence = MixedSequenceReview(len(plan.waypoints))
         self.entry = None
         self.transit_z = None
@@ -158,7 +161,12 @@ class RelativeNavigator:
         return result,new_yaw
 
     def update(self, leader, follower, feedback, *, now_ns, next_requested=False):
-        """One validated feedback cycle. 'next' never skips or queues a stage."""
+        """Check feedback on every poll; generate/send the latest target at 20 Hz.
+
+        A manual next event is checked immediately against the current poses,
+        even between send deadlines. It never queues historical target points.
+        Target and reference are published together on the next send tick.
+        """
         if self.terminated:
             return False
         if self.fsm.phase is OffboardPhase.IDLE:
@@ -178,12 +186,17 @@ class RelativeNavigator:
             phase = self.fsm.update(OffboardInputs(
                 data_ready=True, flight_authorized=True, armed=True, airborne=True,
                 offboard=feedback.offboard, prestream_confirmed=self.streamer.prestream_confirmed(now_ns),
-                tx_ok=not self.streamer.failed), now_s=now_ns/1e9)
+                tx_ok=self.streamer.running and not self.streamer.failed), now_s=now_ns/1e9)
             if phase is OffboardPhase.ABORTED:
                 return self.stop(self.fsm.reason, now_ns=now_ns, fault=True)
             just_entered = phase is OffboardPhase.HOLD and self.entry is None
             if just_entered:
                 self.entry = follower
+            # One clock for the target generator and existing sender. Keep
+            # the fast telemetry loop independent, including immediate mode exit.
+            due = now_ns >= self.streamer.next_send_ns
+            if not due and not next_requested:
+                return False
             position,yaw = self._desired(leader)
             self._check_target(position)
             self.within = self.entry is not None and self._at_target(follower,position,yaw)
@@ -199,7 +212,10 @@ class RelativeNavigator:
                 position,yaw = self._desired(leader)
                 self._check_target(position)
                 self.within = False
-            self.target,self.target_yaw = position,yaw
+            if not due:
+                # Operator action is consumed once, not delayed or repeated.
+                # The next scheduled tick uses the latest leader observation.
+                return False
             # Slew from the last successfully transmitted reference, not from
             # an untransmitted tick. No reinitialization on leader movement.
             ref,ref_yaw = self._slew(position,yaw,now_ns)
@@ -210,6 +226,7 @@ class RelativeNavigator:
             if self.streamer.failed:
                 return self.stop(self.streamer.reason,now_ns=now_ns,fault=True)
             if sent:
+                self.target,self.target_yaw = position,yaw
                 self.reference,self.reference_yaw = ref,ref_yaw
                 self.last_reference_ns = now_ns
             return sent

@@ -121,5 +121,55 @@ class RelativeNavigatorTests(unittest.TestCase):
                 main(args+["--execute"])
 
 
+    def test_latest_target_at_20hz_independent_of_fast_feedback_poll(self):
+        self.enter()
+        for stage in ("ALIGN_YAW","ASCEND","TRANSIT","DESCEND","P1"):
+            self.tick(next_requested=True)
+            self.reach(stage)
+        # Finish any remaining slew inside the arrival tolerance.
+        for _ in range(10):
+            self.tick()
+        self.assertEqual(self.nav.streamer.period_ns,50_000_000)
+        start=self.now
+        start_target=self.nav.target
+        start_position=self.leader.position_m
+        previous=self.nav.reference
+        count=len(self.records)
+        with patch.object(self.nav,"_desired",wraps=self.nav._desired) as compute:
+            for i in range(1,201):
+                now=start+i*5_000_000
+                self.leader=replace(self.leader,position_m=Vector3(
+                    start_position.x+.5*(now-start)/1e9,start_position.y,start_position.z))
+                pos,yaw=self.records[-1]
+                self.follower=replace(self.follower,position_m=pos,yaw_rad=yaw)
+                sent=self.nav.update(self.leader,self.follower,self.fb(True),now_ns=now)
+                self.assertEqual(sent,i%10==0)
+                if sent:
+                    self.assertAlmostEqual(self.nav.target.x,start_target.x+.5*(now-start)/1e9)
+                    self.assertAlmostEqual(math.dist(previous.as_tuple(),self.nav.reference.as_tuple()),.025)
+                    previous=self.nav.reference
+                else:
+                    self.assertEqual(self.nav.reference,previous)
+            self.assertEqual(compute.call_count,20)
+        self.assertEqual(len(self.records)-count,20)
+        self.assertEqual(self.nav.streamer.get_statistics()["max_gap_ms"],50)
+        # Mode exit still stops before the next send deadline.
+        self.nav.update(self.leader,self.follower,self.fb(False),now_ns=start+1_005_000_000)
+        self.assertEqual(self.nav.reason,"MODE_EXIT")
+        self.assertFalse(self.nav.streamer.running)
+
+    def test_manual_next_between_send_ticks_not_lost(self):
+        self.enter()
+        count=len(self.records)
+        # An operator command need not land exactly on the 50 ms boundary.
+        self.assertFalse(self.nav.update(self.leader,self.follower,self.fb(True),
+                         now_ns=self.now+5_000_000,next_requested=True))
+        self.assertEqual(self.nav.sequence.active_stage,"ALIGN_YAW")
+        self.assertEqual(len(self.records),count)
+        self.assertTrue(self.tick())
+        self.assertEqual(len(self.records),count+1)
+        self.assertEqual(self.nav.sequence.active_stage,"ALIGN_YAW")
+
+
 if __name__=="__main__":
     unittest.main(verbosity=2)
