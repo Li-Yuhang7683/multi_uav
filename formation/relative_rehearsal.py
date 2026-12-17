@@ -1,4 +1,5 @@
 """In-memory rehearsal adapter. No navigator, network or aircraft commands."""
+from dataclasses import dataclass
 from enum import Enum
 import math
 from localization.diagnostics import DiagnosticReport
@@ -281,6 +282,16 @@ class EntryCaptureReview:
         return self._phase
 
 
+@dataclass(frozen=True)
+class RelativeArrivalReview:
+    """Instantaneous display-only pose error, not a stable arrival event."""
+    stage: str
+    horizontal_error_m: float
+    vertical_error_m: float
+    yaw_error_rad: float
+    within_tolerance: bool
+
+
 class RelativeSessionRehearsal:
     """Compose existing entry and mixed-reference reviews in one offline session.
 
@@ -361,6 +372,38 @@ class RelativeSessionRehearsal:
             self._capture._end(EntryReviewPhase.FAULT, "MOCK_LEADER_REFERENCE_INVALID")
             self._sync_termination()
             raise
+
+    def inspect_arrival(self, leader, follower, *, horizontal_tolerance_m,
+                        vertical_tolerance_m, yaw_tolerance_rad):
+        """Compare supplied synthetic poses against the current moving reference.
+
+        Explicit test tolerances only. No speed/settling claim, no timestamps,
+        no implicit arrival annotation or advancement, no flight authorization.
+        """
+        if (self.phase is not EntryReviewPhase.CAPTURED
+                or self.review.reference_mode is None):
+            return None
+        for value in (horizontal_tolerance_m, vertical_tolerance_m, yaw_tolerance_rad):
+            if not finite_number(value) or value <= 0:
+                raise ValueError("Invalid illustrative arrival tolerance")
+        if yaw_tolerance_rad > math.pi:
+            raise ValueError("Invalid illustrative yaw tolerance")
+        if (not isinstance(follower, IllustrativePose)
+                or (follower.vehicle_id, follower.frame_id) !=
+                   (self._plan.follower_vehicle_id, self._plan.frame_id)):
+            raise ValueError("Follower illustration identity/frame mismatch")
+        target = self.preview(leader)
+        actual, desired = follower.position_m, target.world_position_m
+        horizontal = math.hypot(actual.x-desired.x, actual.y-desired.y)
+        vertical = abs(actual.z-desired.z)
+        heading = yaw_error(target.world_yaw_rad, follower.yaw_rad)
+        if not all(math.isfinite(v) for v in (horizontal, vertical, heading)):
+            raise ValueError("Invalid illustrative pose error")
+        return RelativeArrivalReview(
+            self.review.active_stage, horizontal, vertical, heading,
+            horizontal <= horizontal_tolerance_m
+            and vertical <= vertical_tolerance_m
+            and abs(heading) <= yaw_tolerance_rad)
 
     def stop(self):
         self._capture.stop()

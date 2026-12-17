@@ -527,5 +527,97 @@ class MixedReferenceRehearsalTests(unittest.TestCase):
                 session.confirm("ALIGN_YAW")
 
 
+    def inspect_pose_error(self, session, leader, follower, **overrides):
+        # Synthetic tolerances, not flight settings.
+        limits = dict(horizontal_tolerance_m=.1,vertical_tolerance_m=.1,
+                      yaw_tolerance_rad=.1)
+        limits.update(overrides)
+        return session.inspect_arrival(leader,follower,**limits)
+
+    def session_at_p1(self):
+        session = self.captured_session()
+        self.advance_prefix(session)
+        session.confirm("P1")
+        return session
+
+    def test_arrival_review_tracks_moving_leader_without_advancing(self):
+        session = self.session_at_p1()
+        state = session.review
+        for leader,position,yaw in (
+            (self.leader,Vector3(12,23,34),math.radians(110)),
+            (self.moved,Vector3(33,38,54),math.radians(20)),
+        ):
+            follower = replace(self.entry,position_m=position,yaw_rad=yaw)
+            result = self.inspect_pose_error(session,leader,follower)
+            self.assertEqual(result.stage,"P1")
+            self.assertTrue(result.within_tolerance)
+            self.assertAlmostEqual(result.horizontal_error_m,0)
+            self.assertAlmostEqual(result.vertical_error_m,0)
+            self.assertAlmostEqual(result.yaw_error_rad,0)
+            self.assertIs(session.review,state)
+        self.assertFalse(self.inspect_pose_error(
+            session,self.moved,replace(self.entry,position_m=Vector3(12,23,34),
+                                      yaw_rad=math.radians(110))).within_tolerance)
+        with self.assertRaises(ValueError):
+            session.confirm("P2")
+
+    def test_arrival_review_rechecks_hold_and_only_manual_advances(self):
+        session = self.session_at_p1()
+        follower = replace(self.entry,position_m=Vector3(33,38,54),yaw_rad=math.radians(20))
+        self.assertTrue(self.inspect_pose_error(session,self.moved,follower).within_tolerance)
+        session.record_mock_arrival("P1")
+        state = session.review
+        self.assertEqual(state.next_stage,"P2")
+        self.assertFalse(self.inspect_pose_error(session,self.leader,follower).within_tolerance)
+        self.assertEqual(session.review.active_stage,"P1")
+        self.assertIs(session.review,state)
+        session.confirm("P2")
+        self.assertFalse(self.inspect_pose_error(session,self.moved,follower).within_tolerance)
+        session.record_mock_arrival("P2")
+        self.assertIs(session.review.status,MixedReviewStatus.FINAL_HOLD)
+        final = replace(self.entry,position_m=Vector3(29,42,49),yaw_rad=math.radians(-30))
+        self.assertTrue(self.inspect_pose_error(session,self.moved,final).within_tolerance)
+
+    def test_arrival_review_mixed_axes_and_wrapped_heading(self):
+        session = self.captured_session()
+        session.confirm("ALIGN_YAW")
+        leader = replace(self.moved,yaw_rad=math.radians(164))
+        follower = replace(self.entry,position_m=Vector3(14,26,31),yaw_rad=math.radians(-179))
+        result = self.inspect_pose_error(session,leader,follower)
+        self.assertTrue(result.within_tolerance)
+        self.assertAlmostEqual(math.degrees(result.yaw_error_rad),-2)
+        displaced = replace(follower,position_m=Vector3(14.3,26,31.2))
+        result = self.inspect_pose_error(session,leader,displaced)
+        self.assertFalse(result.within_tolerance)
+        self.assertAlmostEqual(result.horizontal_error_m,.3)
+        self.assertAlmostEqual(result.vertical_error_m,.2)
+        session.record_mock_arrival("ALIGN_YAW")
+        session.confirm("ASCEND")
+        session.record_mock_arrival("ASCEND",ascent_world_height_m=33.25)
+        session.confirm("TRANSIT")
+        follower = replace(self.entry,position_m=Vector3(31,42,33.25),
+                           yaw_rad=math.radians(15))
+        self.assertTrue(self.inspect_pose_error(session,self.moved,follower).within_tolerance)
+        self.assertFalse(self.inspect_pose_error(session,self.moved,
+            replace(follower,position_m=Vector3(31,42,53))).within_tolerance)
+
+    def test_arrival_review_invalid_input_and_inactive_session(self):
+        for session in (self.session_review(),self.captured_session()):
+            self.assertIsNone(self.inspect_pose_error(session,self.leader,self.entry))
+        session = self.session_at_p1()
+        state = session.review
+        for overrides in (dict(horizontal_tolerance_m=0),
+                          dict(vertical_tolerance_m=True),
+                          dict(yaw_tolerance_rad=float("nan")),
+                          dict(yaw_tolerance_rad=math.pi+1)):
+            with self.assertRaises(ValueError):
+                self.inspect_pose_error(session,self.leader,self.entry,**overrides)
+        with self.assertRaises(ValueError):
+            self.inspect_pose_error(session,self.leader,self.leader)
+        self.assertIs(session.review,state)
+        session.stop()
+        self.assertIsNone(self.inspect_pose_error(session,self.leader,self.entry))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
