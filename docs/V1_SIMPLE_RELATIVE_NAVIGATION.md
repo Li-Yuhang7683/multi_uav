@@ -132,3 +132,32 @@ Operator-declared current pair: leader body_5 at 192.168.31.42, follower body_4 
 Operator reports both SYS_IDs match configuration, external vision position/height/yaw fusion and local state validity on both PX4 1.18.0 aircraft, and confirms common coordinates/heading by physical placement. heading_good_for_control was False in NSH logs; operator states it does not affect the current local setup. Treat this as operator evidence for ground review, not a waiver of any existing flight check. Manual control signal lost was reported and remains a flight verification item. No further SITL requested.
 
 New entry point: `python -m scripts.relative_ground_preview --leader body_5 --follower body_4`. Explicit pair from current config; no hardcoded endpoints. Disarmed on-ground fresh flight feedback, existing SafetyMonitor and world-transform/reset checks, fresh position and yaw and bounded receive-time skew required for snapshot. No control sender, arming or mode command. GCS heartbeat and telemetry interval requests only. Bounded 20 s acquisition; optional explicit seven-number static illustration, not a flight plan or clearance test. Receive-time skew is not sensor synchronization. No hardware validation yet. Four synthetic tests, 25 whitelist entries; CI/local acceptance pending.
+
+## Step 4.4.2 — dual-aircraft ground snapshot accepted (2026-12-17)
+
+Operator-provided WSL evidence at `a5850bb6edf61a7d8a6ac7aa43401e8096f68c60`: four ground-preview unit tests passed, 25/25 offline whitelist entries passed, [CI 49986272393](https://github.com/Li-Yuhang7683/multi_uav/actions/runs/49986272393) reported successful; the ground-IP configuration commit also passed [CI 49986821355](https://github.com/Li-Yuhang7683/multi_uav/actions/runs/49986821355) (connector verified completed/success).
+
+Current configuration verified at this baseline: ground 192.168.31.66, source 245/190, heartbeat 10 Hz; leader body_5 (5/1, 192.168.31.42:14550, local 14552), follower body_4 (4/1, 192.168.31.28:14550, local 14551). Both CORVON_743V2/PX4 1.18.0 per operator. Initial Errno 99 with the old ground IP was resolved by the configuration commit.
+
+Command: `python -m scripts.relative_ground_preview --leader body_5 --follower body_4`.
+
+| Observation | body_5 (leader) | body_4 (follower) |
+| --- | --- | --- |
+| WORLD_XYZ m | (-0.0985435322, 0.5759717226, 0.0034866172) | (-0.0879553556, -0.0007571961, 0.0100311479) |
+| WORLD_YAW deg | -0.183 | 0.114 |
+| Position receive age ms | 0.15 | 2.46 |
+| Yaw receive age ms | 20.2 | 45.64 |
+| heading_valid | None | None |
+| Odometry reset counter | 9 | 9 |
+
+Follower-relative FLU m: (0.012428480344115889, -0.5766921952227434, 0.006544530624523759); relative yaw 0.296 deg. The current snapshot places the follower on the leader's right, not the historical left-side arrangement. Do not reuse these positions as a future task reference. Both aircraft reported 11 transmitted GCS heartbeats and three telemetry interval requests; POSITION_TARGET_LOCAL_NED in the receive log is not an outgoing control target.
+
+Observed markers: `GROUND OBSERVATION ONLY | flight_authorized=False` and `[PASS] DUAL GROUND SNAPSHOT`. Initial TRANSFORM_INACTIVE waits resolved within acquisition. PASS is limited to the operator-reported single disarmed, on-ground snapshot; not continuous communication, synchronization, clearance, control, or flight acceptance. Manual RC takeover remains to be independently verified before flight. No EKF or safety changes.
+
+## Step 4.4.3 — static five-stage endpoint preview from real feedback (pending)
+
+Source review at the Step 4.4.2 baseline confirms the existing optional `--preview` accepts exactly seven explicit numbers in this order: yaw_deg upper_m first_forward first_left lower_m final_forward final_left. Reuse scripts/relative_ground_preview.py, formation/relative_task.py and formation/relative_preview.py without executable changes. No SITL/Gazebo; no new geometry or flight execution. Values are operator-selected display-only inputs, not approved flight parameters. Keep both aircraft disarmed, on ground and preferably propellers removed. Acquire a new snapshot in this same invocation.
+
+Acceptance: report both identities, new world poses and follower-relative pose; print STATIC ENDPOINT ILLUSTRATION ONLY and exactly ALIGN_YAW, ASCEND, TRANSIT, DESCEND, FINAL_TRANSIT in order. Verify initial position preservation, horizontal invariance during vertical stages, vertical invariance during horizontal stages, requested relative endpoints and wrapped leader-relative yaw; no control setpoints, arm or mode changes. Existing declaration requires finite numbers, yaw in [-180,180], upper > 0, lower < upper, and upper not below the newly observed initial relative height. These are arithmetic checks, not safety criteria. Equal-height ascent is a permitted no-op but does not demonstrate a vertical change. Require successful process exit and snapshot PASS, inspect the five output rows and TX statistics separately. Static endpoints assume a frozen leader and exact arrival, do not validate a route or clearances, and cannot authorize flight.
+
+Current sole next action: operator runs the existing ground-preview entry point with seven explicit display-only inputs and returns the complete output. Step 4.4.3 remains pending until that evidence is reviewed. Do not advance to task-session or flight execution in this step.
