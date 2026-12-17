@@ -1,9 +1,16 @@
 """Ground preview checks with synthetic state; no sockets."""
 import unittest
+from contextlib import redirect_stdout, redirect_stderr
+from io import StringIO
 from dataclasses import replace
 from types import SimpleNamespace
 
-from scripts.relative_ground_preview import validate_pair, snapshot, pair_snapshot, FRAME
+from scripts.relative_ground_preview import (
+    validate_pair, snapshot, pair_snapshot, parse_task, report, FRAME,
+)
+from formation.relative_task import RelativeTask, RelativeWaypointTask
+from localization.models import MissionFrame, LocalizationAssignment
+from localization.configuration import LocalizationCatalog
 from state.vehicle_state import (
     Vector3, VehicleState, DataTimestamp, LocalKinematicState,
     WorldKinematicState, FlightState, EstimatorState, ResetState,
@@ -83,6 +90,62 @@ class GroundTests(unittest.TestCase):
         world.is_active = lambda n: n=="a"
         with self.assertRaisesRegex(RuntimeError,"TRANSFORM_INACTIVE"):
             pair_snapshot(world,registry,"a","b",NOW)
+
+
+    def test_parse_waypoints_order_and_legacy(self):
+        base = ["--leader","a","--follower","b"]
+        _, task = parse_task(base)
+        self.assertIsNone(task)
+        _, task = parse_task(base + ["--preview","0","2","1","0","1","2","0"])
+        self.assertIsInstance(task, RelativeTask)
+        _, task = parse_task(base + ["--waypoint","1","-2","3","0"]*6)
+        self.assertIsInstance(task, RelativeWaypointTask)
+        self.assertEqual(len(task.waypoints), 6)
+        _, task = parse_task(base + ["--waypoint","1","-2","3","0",
+                                     "--waypoint","4","5","-6","-90"])
+        self.assertEqual((task.leader_vehicle_id, task.follower_vehicle_id, task.frame_id),
+                         ("a","b",FRAME))
+        self.assertEqual(tuple((p.forward_m,p.left_m,p.up_m,p.relative_yaw_deg)
+                               for p in task.waypoints),
+                         ((1,-2,3,0),(4,5,-6,-90)))
+
+    def test_parse_invalid_waypoints(self):
+        base = ["--leader","a","--follower","b"]
+        for suffix in (["--waypoint","1","2","3"],
+                       ["--waypoint","1","2","nan","0"],
+                       ["--waypoint","1","2","3","181"],
+                       ["--waypoint","1","2","3","0",
+                        "--preview","0","2","1","0","1","2","0"]):
+            with self.subTest(suffix=suffix), redirect_stderr(StringIO()):
+                with self.assertRaises(SystemExit) as cm:
+                    parse_task(base + suffix)
+                self.assertEqual(cm.exception.code, 2)
+
+    def test_ground_waypoint_report(self):
+        a,pa = fixture("a",1,Vector3(10,20,30))
+        b,pb = fixture("b",2,Vector3(12,24,29))
+        registry = VehicleRegistry((pa,pb),source_system_id=245)
+        catalog = LocalizationCatalog(
+            (MissionFrame(FRAME,"indoor_mocap","WORLD_FLU","origin","SITE_RELATIVE"),),
+            (LocalizationAssignment("a",FRAME),LocalizationAssignment("b",FRAME)))
+        world = SimpleNamespace(is_active=lambda n: True,get_state={"a":a,"b":b}.__getitem__,
+                                transforms={"a":TRANSFORM,"b":TRANSFORM})
+        leader,follower = pair_snapshot(world,registry,"a","b",NOW)
+        _,task = parse_task(["--leader","a","--follower","b",
+                             "--waypoint","1","2","3","0",
+                             "--waypoint","-2","4","-1","15"])
+        out = StringIO()
+        with redirect_stdout(out):
+            report(leader,follower,registry,world,NOW,task,catalog)
+        lines = out.getvalue().splitlines()
+        self.assertIn("GROUND OBSERVATION ONLY | flight_authorized=False",lines)
+        self.assertIn("STATIC RELATIVE WAYPOINT PREVIEW ONLY | clearance not checked",lines)
+        self.assertIn("WAYPOINT_COUNT= 2",lines)
+        rows = [line for line in lines if line.startswith(("P1 ","P2 "))]
+        self.assertEqual(len(rows),2)
+        self.assertTrue(rows[0].startswith("P1 RELATIVE_FLU_M="))
+        self.assertTrue(rows[1].startswith("P2 RELATIVE_FLU_M="))
+        self.assertIn("[PASS] STATIC RELATIVE WAYPOINT PREVIEW",lines)
 
 
 if __name__ == "__main__":

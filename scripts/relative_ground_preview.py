@@ -19,8 +19,10 @@ from safety.safety_monitor import SafetyMonitor
 from vehicles.legacy import migrate_legacy
 from localization.models import MissionFrame
 from localization.configuration import from_legacy_registry
-from formation.relative_task import RelativeTask, HorizontalOffset
-from formation.relative_preview import IllustrativePose, illustrate
+from formation.relative_task import (
+    RelativeTask, HorizontalOffset, RelativeWaypoint, RelativeWaypointTask,
+)
+from formation.relative_preview import IllustrativePose, illustrate, illustrate_waypoints
 
 ROOT = Path(__file__).resolve().parents[1]
 FRAME = "indoor-ground-review"
@@ -80,20 +82,51 @@ def report(leader, follower, registry, world, now_ns, task=None, catalog=None):
               "reset=",state.reset.odometry_reset_counter)
     print("FOLLOWER_RELATIVE_FLU_M:",relative.as_tuple())
     print("RELATIVE_YAW_DEG:",round(math.degrees(yaw_error(follower.yaw_rad,leader.yaw_rad)),3))
-    if task is not None:
+    if isinstance(task, RelativeWaypointTask):
+        points = illustrate_waypoints(task, leader, follower, catalog, registry)
+        print("STATIC RELATIVE WAYPOINT PREVIEW ONLY | clearance not checked")
+        print("WAYPOINT_COUNT=", len(points))
+        for point in points:
+            print(f"P{point.index}", "RELATIVE_FLU_M=", point.relative_position_m.as_tuple(),
+                  "WORLD_XYZ_M=", point.world_position_m.as_tuple(),
+                  "RELATIVE_YAW_DEG=", task.waypoints[point.index-1].relative_yaw_deg,
+                  "WORLD_YAW_DEG=", math.degrees(point.world_yaw_rad))
+        print("[PASS] STATIC RELATIVE WAYPOINT PREVIEW")
+    elif task is not None:
         print("STATIC ENDPOINT ILLUSTRATION ONLY | clearance not checked")
         for point in illustrate(task,leader,follower,catalog,registry):
             print(point.stage.value,point.relative_position_m.as_tuple(),
                   point.world_position_m.as_tuple(),math.degrees(point.world_yaw_rad))
 
 
-def main():
+def parse_task(argv=None):
+    """Parse display-only declarations before any hardware connection."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--leader",required=True)
     parser.add_argument("--follower",required=True)
-    parser.add_argument("--preview",type=float,nargs=7,metavar="VALUE",
-                        help="Optional display only: yaw_deg upper_m first_forward first_left lower_m final_forward final_left")
-    args = parser.parse_args()
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--preview",type=float,nargs=7,metavar="VALUE",
+                       help="Legacy display only: yaw_deg upper_m first_forward first_left lower_m final_forward final_left")
+    group.add_argument("--waypoint",type=float,nargs=4,action="append",
+                       metavar=("X","Y","Z","YAW"),
+                       help="Repeat for ordered static leader-relative FLU meters and yaw degrees")
+    args = parser.parse_args(argv)
+    task = None
+    try:
+        if args.waypoint is not None:
+            task = RelativeWaypointTask(args.leader, args.follower, FRAME,
+                                        tuple(RelativeWaypoint(*p) for p in args.waypoint))
+        elif args.preview is not None:
+            yaw,upper,fx,fy,lower,lx,ly = args.preview
+            task = RelativeTask(args.leader,args.follower,FRAME,yaw,upper,
+                                HorizontalOffset(fx,fy),lower,HorizontalOffset(lx,ly))
+    except ValueError as exc:
+        parser.error(str(exc))
+    return args, task
+
+
+def main():
+    args, task = parse_task()
     fleet = FleetManager(str(ROOT/"config/vehicles.json"))
     validate_pair(fleet.vehicle_names,args.leader,args.follower)
     transforms = json.loads((ROOT/"config/transforms.json").read_text())
@@ -102,11 +135,8 @@ def main():
     registry = migrate_legacy(fleet.config,transforms,environment="indoor_mocap")
     catalog = from_legacy_registry(registry,MissionFrame(
         FRAME,"indoor_mocap","WORLD_FLU","operator-confirmed-indoor-origin","SITE_RELATIVE"))
-    task = None
-    if args.preview is not None:
-        yaw,upper,fx,fy,lower,lx,ly = args.preview
-        task = RelativeTask(args.leader,args.follower,FRAME,yaw,upper,
-                            HorizontalOffset(fx,fy),lower,HorizontalOffset(lx,ly))
+    if task is not None:
+        task.validate_references(catalog, registry)
     manager = StateManager(fleet)
     world = WorldStateManager(manager,str(ROOT/"config/transforms.json"))
     for name in fleet.vehicle_names:
