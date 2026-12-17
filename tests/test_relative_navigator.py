@@ -14,7 +14,7 @@ from safety.target_guard import FlightBounds,TargetGuard
 from state.coordinate_transform import CoordinateTransform
 from state.vehicle_state import Vector3
 from state.yaw_state import yaw_error
-from scripts.run_uav_relative_target import main
+from scripts.run_uav_relative_target import main, leader_reference_ready
 
 
 class RelativeNavigatorTests(unittest.TestCase):
@@ -219,6 +219,28 @@ class RelativeNavigatorTests(unittest.TestCase):
         self.assertEqual(RelativeNavigator._next_point(actual,nearby),nearby)
         self.assertEqual(RelativeNavigator._next_point(actual,actual),actual)
         self.assertLess(self.nav.point_tolerance_m,POINT_STEP_M)
+
+
+    def test_ground_leader_requires_disarmed_landed_fresh_feedback(self):
+        ground=FlightFeedback(False,False,False,1,0,"MANUAL",True,True)
+        self.assertTrue(leader_reference_ready(ground,on_ground=True))
+        self.assertFalse(leader_reference_ready(ground,on_ground=False))
+        for invalid in (dict(armed=True),dict(armed=None),dict(airborne=True),
+                        dict(airborne=None),dict(offboard=True),dict(offboard=None),
+                        dict(heartbeat_fresh=False),dict(landed_state_fresh=False)):
+            self.assertFalse(leader_reference_ready(replace(ground,**invalid),on_ground=True))
+        flying=self.fb(False)
+        self.assertTrue(leader_reference_ready(flying,on_ground=False))
+        self.assertFalse(leader_reference_ready(flying,on_ground=True))
+        self.assertFalse(leader_reference_ready(self.fb(True),on_ground=False))
+
+    def test_ground_leader_cli_preserves_execution_lock(self):
+        args=["--leader","body_5","--follower","body_4","--leader-on-ground",
+              "--upper-height","1","--first-xy","1","0","--lower-height",".5"]
+        with patch("communication.fleet_manager.FleetManager.open",side_effect=AssertionError("No UDP")):
+            main(args)
+            with self.assertRaisesRegex(RuntimeError,"transmission locked"):
+                main(args+["--execute"])
 
 
 if __name__=="__main__":

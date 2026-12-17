@@ -36,6 +36,8 @@ def parse_args(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--leader", required=True)
     p.add_argument("--follower", required=True)
+    p.add_argument("--leader-on-ground", action="store_true",
+                   help="Use a powered, disarmed ground leader as a pose reference")
     p.add_argument("--upper-height", required=True, type=float)
     p.add_argument("--first-xy", required=True, type=float, nargs=2, metavar=("FORWARD","LEFT"))
     p.add_argument("--lower-height", required=True, type=float)
@@ -130,6 +132,17 @@ def prepare_pair(world, fleet, plan, monitor, age_ms):
     raise RuntimeError("Pair preparation timeout: "+last_error)
 
 
+def leader_reference_ready(feedback, *, on_ground):
+    """Check the explicitly selected leader operating state, not its flight authority."""
+    if not (feedback.heartbeat_fresh and feedback.landed_state_fresh
+            and feedback.offboard is False):
+        return False
+    if on_ground:
+        return feedback.armed is False and feedback.airborne is False
+    return (feedback.armed is True and feedback.airborne is True
+            and feedback.main_mode == 3)
+
+
 def execute_session(fleet, world, plan, guard, verified, args, limits):
     if not RELATIVE_EXECUTION_VERIFIED:
         raise RuntimeError("Relative flight transmission locked pending integration review")
@@ -144,17 +157,25 @@ def execute_session(fleet, world, plan, guard, verified, args, limits):
     fleet.open()
     try:
         prepare_pair(world,fleet,plan,monitor,args.feedback_age_ms)
-        print("[ACTION] Manually establish Position hover on both aircraft")
+        if args.leader_on_ground:
+            print("[ACTION] Keep leader powered and disarmed; establish follower Position hover")
+        else:
+            print("[ACTION] Manually establish Position hover on both aircraft")
         deadline = time.monotonic()+60
         while time.monotonic()<deadline:
             world.update_many(fleet.poll(timeout=.005))
             now = time.monotonic_ns()
             (leader,ls,lf,lc),(follower,fs,ff,fc) = read_pair(
                 world,fleet,plan,monitor,now,args.feedback_age_ms)
-            if not (lf.heartbeat_fresh and lf.landed_state_fresh and lf.main_mode==3
-                    and lf.offboard is False and ff.main_mode==3 and ff.offboard is False):
-                raise RuntimeError("Both aircraft must stay in Position before entry")
-            if (lf.armed is True and lf.airborne is True
+            if not (ff.main_mode==3 and ff.offboard is False):
+                raise RuntimeError("Follower must stay in Position before entry")
+            if args.leader_on_ground:
+                if not leader_reference_ready(lf,on_ground=True):
+                    raise RuntimeError("Ground leader must remain disarmed and on ground")
+            elif not (lf.heartbeat_fresh and lf.landed_state_fresh and lf.main_mode==3
+                      and lf.offboard is False):
+                raise RuntimeError("Leader must stay in Position before entry")
+            if (leader_reference_ready(lf,on_ground=args.leader_on_ground)
                     and hover.update(fs,ff,fc,guard.check_target(fs.world.position),now_ns=now)):
                 auth = evaluate_flight_authorization(fs,ff,fc,guard.check_target(fs.world.position),
                     verified,heading_confirmed=args.heading_confirmed,manual_authorized=args.execute,
@@ -174,9 +195,9 @@ def execute_session(fleet, world, plan, guard, verified, args, limits):
             now = time.monotonic_ns()
             (leader,ls,lf,lc),(follower,fs,ff,fc) = read_pair(
                 world,fleet,plan,monitor,now,args.feedback_age_ms)
-            if not (lf.heartbeat_fresh and lf.landed_state_fresh and lf.armed is True
-                    and lf.airborne is True and lf.main_mode==3 and lf.offboard is False):
-                raise RuntimeError("Leader Position feedback lost")
+            if not leader_reference_ready(lf,on_ground=args.leader_on_ground):
+                raise RuntimeError("Ground leader state invalid" if args.leader_on_ground
+                                   else "Leader Position feedback lost")
             command = None
             if select.select([sys.stdin],[],[],0)[0]:
                 command = sys.stdin.readline().strip().lower()
@@ -226,6 +247,7 @@ def main(argv=None):
         print(f"Pose sampling / setpoint stream: {TARGET_UPDATE_HZ:g} Hz nominal (50 ms)")
         print(f"Short waypoint: {POINT_STEP_M*100:g} cm; replan only on measured arrival")
         print("Leader:",plan.leader_vehicle_id,"Follower:",plan.follower_vehicle_id)
+        print("Leader reference mode:", "DISARMED_GROUND" if args.leader_on_ground else "AIRBORNE_POSITION")
         for name in fleet.vehicle_names:
             client = fleet.get_client(name)
             print(name,client.local_address,"->",client.remote_address)
