@@ -59,6 +59,8 @@ def parse_args(argv=None):
                       help="Explicit first-flight test: disarmed ground leader, follower only")
     mode.add_argument("--check-ground", action="store_true",
                       help="Read actual disarmed poses and inspect planned endpoints; no setpoints")
+    mode.add_argument("--check-airborne", action="store_true",
+                      help="Review manually established dual Position hover; no setpoints")
     return p.parse_args(argv)
 
 
@@ -154,6 +156,12 @@ def leader_reference_ready(feedback, *, on_ground):
 
 def validate_execution_request(args):
     """Separate a narrow, explicit trial from general verified execution."""
+    if args.check_airborne:
+        if args.leader_on_ground:
+            raise ValueError("Airborne check requires airborne leader reference")
+        if (args.feedback_age_ms is None or not math.isfinite(args.feedback_age_ms)
+                or not 0 < args.feedback_age_ms <= 200):
+            raise ValueError("Airborne check requires explicit feedback age in (0, 200] ms")
     if args.execute and not RELATIVE_EXECUTION_VERIFIED:
         raise RuntimeError("Relative flight transmission locked pending integration review")
     if args.flight_test:
@@ -341,6 +349,75 @@ def check_ground(fleet, world, plan, guard, age_ms):
         fleet.close()
 
 
+def check_airborne(fleet, world, plan, guard, age_ms):
+    """Inspect actual manual dual hover; never construct a navigator/sender.
+
+    Communication is limited to the existing preparation and polling paths
+    (heartbeat, telemetry interval requests and received feedback).
+    Passing endpoint checks does not validate path clearance or authorize flight.
+    """
+    monitor = SafetyMonitor()
+    entry = AirborneEntryReadiness(guard)
+    fleet.open()
+    try:
+        prepare_pair(world,fleet,plan,monitor,age_ms)
+        print("[ACTION] Dual manual Position hover review; no Offboard or setpoints")
+        deadline = time.monotonic()+60
+        next_report_ns = 0
+        while time.monotonic()<deadline:
+            world.update_many(fleet.poll(timeout=.005))
+            now = time.monotonic_ns()
+            (leader,ls,lf,lc),(follower,fs,ff,fc) = read_pair(
+                world,fleet,plan,monitor,now,age_ms)
+            for name,fb in ((plan.leader_vehicle_id,lf),(plan.follower_vehicle_id,ff)):
+                if not (fb.heartbeat_fresh and fb.landed_state_fresh
+                        and fb.main_mode==3 and fb.offboard is False):
+                    raise RuntimeError(name+": must remain in Position during hover review")
+            ready = entry.update(
+                leader_state=ls,leader_feedback=lf,leader_safety=lc,
+                follower_state=fs,follower_feedback=ff,follower_safety=fc,now_ns=now)
+            if now >= next_report_ns or ready:
+                for pose,state,fb,detector in ((leader,ls,lf,entry.leader_hover),
+                                               (follower,fs,ff,entry.follower_hover)):
+                    print(pose.vehicle_id,"Mode:",fb.mode_name,
+                          "Armed:",fb.armed,"Airborne:",fb.airborne,
+                          "WORLD:",pose.position_m.as_tuple(),
+                          "Speed:",round(state.world.velocity.norm(),3),
+                          "StableTime:",round(detector.stable_time_s,2),
+                          "Ready:",detector.stable,
+                          "LastRejection:",detector.last_rejection)
+                next_report_ns = now+1_000_000_000
+            if ready:
+                break
+        else:
+            raise RuntimeError("Dual Position hover review timeout")
+        print("Leader WORLD:",leader.position_m.as_tuple(),
+              "YawDeg:",math.degrees(leader.yaw_rad))
+        print("Follower WORLD:",follower.position_m.as_tuple(),
+              "YawDeg:",math.degrees(follower.yaw_rad))
+        print("Preview only: actual Offboard entry XY and transit Z may differ; no clearance assurance")
+        alignment = illustrate_reference(leader,follower,mode="ALIGN_YAW",
+                                         relative_yaw_deg=plan.relative_yaw_deg)
+        for stage,target in (("ALIGN_YAW",alignment),*preview_ground_endpoints(plan,leader,follower)):
+            result = guard.check_target(target.world_position_m)
+            print(stage,"WORLD:",target.world_position_m.as_tuple(),
+                  "YawDeg:",math.degrees(target.world_yaw_rad),
+                  "Bounds:","PASS" if result.accepted else "|".join(result.reasons))
+        check_hover_endpoints(plan,leader,follower,guard)
+    finally:
+        # Report position transmission counts on both success and failure.
+        try:
+            stats = fleet.get_statistics()
+            counts = {n:stats[n].get("TX_LOCAL_POSITION_TARGET",0) for n in fleet.vehicle_names}
+            print("Position targets sent:",counts)
+        finally:
+            fleet.close()
+    if any(counts.values()):
+        raise RuntimeError("Unexpected position transmission during read-only hover review")
+    print("[PASS] Dual Position hover and illustrative endpoints; zero position commands")
+    print("[LOCKED] Real relative execution pending integration review")
+
+
 def main(argv=None):
     args = parse_args(argv)
     plan = make_plan(args)
@@ -370,6 +447,9 @@ def main(argv=None):
                     or args.feedback_age_ms<=0):
                 raise ValueError("Explicit feedback age required for ground check")
             check_ground(fleet,world,plan,guard,args.feedback_age_ms)
+            return
+        if args.check_airborne:
+            check_airborne(fleet,world,plan,guard,args.feedback_age_ms)
             return
         if not (args.execute or args.flight_test):
             print("[PASS] Relative mission configuration loaded; no UDP opened")
