@@ -14,6 +14,7 @@ from pathlib import Path
 
 from pymavlink.dialects.v20 import common as mav
 from communication.fleet_manager import FleetManager
+from controller.airborne_entry_readiness import AirborneEntryReadiness
 from controller.flight_feedback import read_flight_feedback
 from controller.hover_readiness import HoverReadiness
 from controller.relative_navigator import RelativeNavigator, RelativeLimits, TARGET_UPDATE_HZ, POINT_STEP_M
@@ -182,7 +183,9 @@ def execute_session(fleet, world, plan, guard, verified, args, limits):
     if isinstance(console, TerminalConsole):
         console.validate_terminal()
     monitor = SafetyMonitor()
-    hover = HoverReadiness()
+    hover = HoverReadiness() if args.leader_on_ground else None
+    airborne_entry = (None if args.leader_on_ground
+                      else AirborneEntryReadiness(guard))
     client = fleet.get_client(plan.follower_vehicle_id)
     nav = RelativeNavigator(plan,world.transforms[plan.follower_vehicle_id],guard,
                             client.send_local_position_target,limits)
@@ -209,15 +212,19 @@ def execute_session(fleet, world, plan, guard, verified, args, limits):
             if args.leader_on_ground:
                 if not leader_reference_ready(lf,on_ground=True):
                     raise RuntimeError("Ground leader must remain disarmed and on ground")
-            elif not (lf.heartbeat_fresh and lf.landed_state_fresh and lf.main_mode==3
-                      and lf.offboard is False):
-                raise RuntimeError("Leader must stay in Position before entry")
-            if (leader_reference_ready(lf,on_ground=args.leader_on_ground)
-                    and hover.update(fs,ff,fc,guard.check_target(fs.world.position),now_ns=now)):
-                if args.flight_test:
-                    check_trial_endpoints(plan,leader,follower,guard)
-                    if leader.position_m.z + plan.upper_height_m <= follower.position_m.z:
-                        raise RuntimeError("Requested ascent endpoint is not above current hover")
+                hover_ready = hover.update(
+                    fs,ff,fc,guard.check_target(fs.world.position),now_ns=now)
+            else:
+                if not (lf.heartbeat_fresh and lf.landed_state_fresh and lf.main_mode==3
+                        and lf.offboard is False):
+                    raise RuntimeError("Leader must stay in Position before entry")
+                hover_ready = airborne_entry.update(
+                    leader_state=ls,leader_feedback=lf,leader_safety=lc,
+                    follower_state=fs,follower_feedback=ff,follower_safety=fc,
+                    now_ns=now)
+            if leader_reference_ready(lf,on_ground=args.leader_on_ground) and hover_ready:
+                if args.flight_test or not args.leader_on_ground:
+                    check_hover_endpoints(plan,leader,follower,guard)
                 auth = evaluate_flight_authorization(fs,ff,fc,guard.check_target(fs.world.position),
                     verified,heading_confirmed=args.heading_confirmed,
                     manual_authorized=args.execute or args.flight_test,
@@ -265,7 +272,7 @@ def execute_session(fleet, world, plan, guard, verified, args, limits):
 
 
 def preview_ground_endpoints(plan, leader, follower):
-    """Illustrative endpoints from current disarmed poses, not airborne capture."""
+    """Illustrative endpoints from supplied poses, not later Offboard capture."""
     common = dict(relative_yaw_deg=plan.relative_yaw_deg)
     upper_z = leader.position_m.z + plan.upper_height_m
     result = [
@@ -291,6 +298,17 @@ def check_trial_endpoints(plan, leader, follower, guard):
         result = guard.check_target(target.world_position_m)
         if not result.accepted:
             raise RuntimeError(stage+": "+"|".join(result.reasons))
+
+
+def check_hover_endpoints(plan, leader, follower, guard):
+    """Review endpoints from measured pre-entry poses, using existing bounds.
+
+    This is not a path or clearance check and does not replace the navigator's
+    live target guard or the explicit execution lock.
+    """
+    check_trial_endpoints(plan,leader,follower,guard)
+    if leader.position_m.z + plan.upper_height_m <= follower.position_m.z:
+        raise RuntimeError("Requested ascent endpoint is not above current hover")
 
 
 def check_ground(fleet, world, plan, guard, age_ms):

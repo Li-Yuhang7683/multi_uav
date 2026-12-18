@@ -3,7 +3,7 @@ import math
 import unittest
 from dataclasses import replace
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from controller.flight_feedback import FlightFeedback
 from controller.relative_navigator import RelativeNavigator,RelativeLimits,POINT_STEP_M
 from controller.offboard_state_machine import OffboardPhase
@@ -12,11 +12,12 @@ from formation.relative_task import MixedReviewPlan,HorizontalOffset,RelativeWay
 from formation.relative_sequence import MixedReviewStatus
 from safety.target_guard import FlightBounds,TargetGuard
 from state.coordinate_transform import CoordinateTransform
-from state.vehicle_state import Vector3
+from state.vehicle_state import DataTimestamp, Vector3, WorldKinematicState
 from state.yaw_state import yaw_error
+from scripts import run_uav_relative_target as runner
 from scripts.run_uav_relative_target import (
     main, leader_reference_ready, preview_ground_endpoints, parse_args,
-    validate_execution_request, check_trial_endpoints,
+    validate_execution_request, check_trial_endpoints, check_hover_endpoints,
 )
 
 
@@ -321,6 +322,82 @@ class RelativeNavigatorTests(unittest.TestCase):
             setattr(invalid,field,value)
             with self.subTest(field=field), self.assertRaises((ValueError,RuntimeError)):
                 validate_execution_request(invalid)
+
+    def test_airborne_hover_endpoints_use_live_leader_height(self):
+        guard = TargetGuard(FlightBounds(Vector3(-3,-3,0),Vector3(3,3,2),.05))
+        plan = replace(self.plan,upper_height_m=1.3)
+        leader = replace(self.leader,position_m=Vector3(0,0,.8))
+        follower = replace(self.follower,position_m=Vector3(-1,0,.5))
+        with self.assertRaisesRegex(RuntimeError,"ASCEND:.*TARGET_Z_ABOVE_MAX"):
+            check_hover_endpoints(plan,leader,follower,guard)
+        leader = replace(leader,position_m=Vector3(0,0,.6))
+        check_hover_endpoints(plan,leader,follower,guard)
+        plan = replace(plan,upper_height_m=.3,lower_height_m=.1)
+        follower = replace(follower,position_m=Vector3(-1,0,1))
+        with self.assertRaisesRegex(RuntimeError,"not above current hover"):
+            check_hover_endpoints(plan,leader,follower,guard)
+
+    def test_airborne_entry_session_waits_for_both_hover_detectors(self):
+        # Exercise the real entry loop and gate with a synthetic clock/fleet.
+        # The production execution lock is bypassed only inside this mock
+        # harness; there are no real clients, UDP sockets, or position sends.
+        args=parse_args(["--leader","body_5","--follower","body_4",
+                         "--upper-height","1","--first-xy","1","0",
+                         "--lower-height",".5","--feedback-age-ms","200",
+                         "--heading-confirmed","--execute"])
+        clock=SimpleNamespace(now=1_000_000_000,polls=0)
+        def poll(**kwargs):
+            clock.now+=50_000_000
+            clock.polls+=1
+            return ()
+        client=Mock()
+        fleet=SimpleNamespace(vehicle_names=("body_4","body_5"),
+                              open=Mock(),close=Mock(),
+                              get_client=Mock(return_value=client),poll=poll)
+        world=SimpleNamespace(transforms={"body_4":self.transform},update_many=Mock())
+        def read_pair(*unused):
+            leader_velocity=Vector3(.2 if clock.polls<=41 else 0,0,0)
+            def sample(pose,vel,time_ns):
+                return SimpleNamespace(world=WorldKinematicState(
+                    position=pose.position_m,velocity=vel,frame="WORLD_FLU",
+                    transform_valid=True,timestamp=DataTimestamp(receive_time_ns=time_ns)))
+            return ((self.leader,sample(self.leader,leader_velocity,clock.now-10_000_000),
+                     self.fb(),SimpleNamespace(ready=True)),
+                    (self.follower,sample(self.follower,Vector3(0,0,0),clock.now),
+                     self.fb(),SimpleNamespace(ready=True)))
+        nav=Mock()
+        def entry(*unused,**kwargs):
+            self.assertEqual(clock.polls,82)  # leader's own 2.0 s stable dwell
+            raise RuntimeError("OFFLINE_ENTRY_REACHED")
+        nav.start.side_effect=entry
+        with patch.object(runner,"RELATIVE_EXECUTION_VERIFIED",True), \
+             patch.object(runner.sys,"stdin",SimpleNamespace(isatty=lambda:True)), \
+             patch.object(runner,"HANDOVER_VERIFIED",{"body_4":True,"body_5":True}), \
+             patch.object(runner.time,"monotonic",lambda:clock.now/1e9), \
+             patch.object(runner.time,"monotonic_ns",lambda:clock.now), \
+             patch.object(runner,"prepare_pair"), \
+             patch.object(runner,"read_pair",side_effect=read_pair), \
+             patch.object(runner,"RelativeNavigator",return_value=nav), \
+             patch.object(runner,"evaluate_flight_authorization",return_value=SimpleNamespace(authorized=True)):
+            with self.assertRaisesRegex(RuntimeError,"OFFLINE_ENTRY_REACHED"):
+                runner.execute_session(fleet,world,self.plan,self.guard,True,args,self.nav.limits)
+        nav.start.assert_called_once()
+        nav.stop.assert_called_once()
+        fleet.close.assert_called_once()
+        fleet.get_client.assert_called_once_with("body_4")
+        client.send_local_position_target.assert_not_called()
+
+    def test_airborne_flight_modes_remain_locked(self):
+        args=["--leader","body_5","--follower","body_4",
+              "--upper-height","1","--first-xy",".5","0","--lower-height",".5",
+              "--speed",".3","--yaw-rate","20","--tolerance",".05",".03","5",
+              "--feedback-age-ms","200","--heading-confirmed","--console","tui"]
+        with patch("communication.fleet_manager.FleetManager.open",
+                   side_effect=AssertionError("No UDP")):
+            with self.assertRaisesRegex(RuntimeError,"transmission locked"):
+                main(args+["--execute"])
+            with self.assertRaisesRegex(RuntimeError,"requires ground leader"):
+                main(args+["--flight-test"])
 
     def test_trial_endpoints_rechecked_from_current_pose(self):
         check_trial_endpoints(self.plan,self.leader,self.follower,self.guard)

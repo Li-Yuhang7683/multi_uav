@@ -34,6 +34,9 @@ CASES = (
     "scripts/test_feedback_hold.py",
     "tests/test_uav_target_endpoints.py",
     "tests/test_relative_navigator.py",
+    "tests/test_relative_console.py",
+    "tests/test_relative_tui.py",
+    "tests/test_airborne_entry_readiness.py",
 )
 
 
