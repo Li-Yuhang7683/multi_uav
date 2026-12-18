@@ -7,7 +7,6 @@ session without asserting that relative flight or handover has been validated.
 import argparse
 import json
 import math
-import select
 import sys
 import tempfile
 import time
@@ -22,6 +21,7 @@ from formation.relative_preview import IllustrativePose, illustrate_reference
 from formation.relative_task import MixedReviewPlan, HorizontalOffset, RelativeWaypoint
 from safety.safety_monitor import SafetyMonitor
 from safety.target_guard import TargetGuard
+from scripts.relative_console import LineConsole, OperatorCommand
 from scripts.run_body_4 import load_flight_bounds, evaluate_flight_authorization
 from scripts.run_uav_target import HANDOVER_VERIFIED, RESET_INTERLOCK_TESTED
 from state.state_manager import StateManager
@@ -221,8 +221,7 @@ def execute_session(fleet, world, plan, guard, verified, args, limits):
                 break
         else:
             raise RuntimeError("Position hover timeout")
-        last_phase = None
-        next_report = 0
+        console = LineConsole()
         while not nav.terminated:
             # Poll feedback continuously, but do not sleep past the next
             # 50 ms target/send deadline if there is no incoming telemetry.
@@ -234,32 +233,14 @@ def execute_session(fleet, world, plan, guard, verified, args, limits):
             if not leader_reference_ready(lf,on_ground=args.leader_on_ground):
                 raise RuntimeError("Ground leader state invalid" if args.leader_on_ground
                                    else "Leader Position feedback lost")
-            command = None
-            if select.select([sys.stdin],[],[],0)[0]:
-                command = sys.stdin.readline().strip().lower()
-                if command in ("stop",""):
-                    nav.stop("OPERATOR_STOP",now_ns=now)
-                    break
+            command = console.poll_command()
+            if command is OperatorCommand.STOP:
+                nav.stop("OPERATOR_STOP",now_ns=now)
+                break
             nav.update(leader,follower,ff,now_ns=now,
                        follower_sample_ns=fs.world.timestamp.receive_time_ns,
-                       next_requested=command=="next")
-            if nav.fsm.phase != last_phase:
-                print("[PHASE]",nav.fsm.phase.value)
-                if nav.fsm.phase.value=="WAIT_OFFBOARD":
-                    print("[ACTION] Manually switch follower to Offboard")
-                if nav.entry is not None and last_phase is not None:
-                    print("[ACTION] 'next' confirms the next stage when target is reached")
-                last_phase = nav.fsm.phase
-            if now>=next_report:
-                print("Stage:",nav.sequence.active_stage,"Next:",nav.sequence.next_stage,
-                      "Within:",nav.within,"Destination:",nav.target,
-                      "Point:",nav.navigation_point,"PointCount:",nav.point_generation,
-                      "PointErrorM:",round(math.dist(follower.position_m.as_tuple(),
-                                                  nav.navigation_point.as_tuple()),3),
-                      "Sent:",nav.streamer.sent_count,
-                      "MaxSendGapMs:",round(nav.streamer.get_statistics()["max_gap_ms"],3),
-                      flush=True)
-                next_report = now+1_000_000_000
+                       next_requested=command is OperatorCommand.NEXT)
+            console.report(nav,follower,now_ns=now)
         print("Session result:",nav.reason)
         if nav.reason not in ("MODE_EXIT","OPERATOR_STOP"):
             raise RuntimeError("Relative session ended: "+nav.reason)

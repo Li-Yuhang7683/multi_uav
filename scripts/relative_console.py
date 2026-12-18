@@ -1,0 +1,110 @@
+"""Operator-facing relative-navigation interface; no transport or flight authority."""
+from dataclasses import dataclass
+from enum import Enum
+import math
+import select
+import sys
+
+
+class OperatorCommand(Enum):
+    NEXT = "next"
+    STOP = "stop"
+
+
+def parse_command(line):
+    """Preserve the original line-console semantics (including blank/EOF stop)."""
+    command = line.strip().lower()
+    if command == "next":
+        return OperatorCommand.NEXT
+    if command in ("stop", ""):
+        return OperatorCommand.STOP
+    return None
+
+
+@dataclass(frozen=True)
+class RelativeStatus:
+    """Display-only snapshot; never pass it back as navigation feedback."""
+    phase: str
+    active_stage: str | None
+    next_stage: str | None
+    within: bool
+    destination: tuple | None
+    point: tuple | None
+    point_count: int
+    point_error_m: float | None
+    sent: int
+    max_send_gap_ms: float
+
+    @classmethod
+    def capture(cls, navigator, follower):
+        destination = (navigator.target.as_tuple()
+                       if navigator.target is not None else None)
+        point = (navigator.navigation_point.as_tuple()
+                 if navigator.navigation_point is not None else None)
+        return cls(
+            phase=navigator.fsm.phase.value,
+            active_stage=navigator.sequence.active_stage,
+            next_stage=navigator.sequence.next_stage,
+            within=navigator.within,
+            destination=destination,
+            point=point,
+            point_count=navigator.point_generation,
+            point_error_m=(math.dist(follower.position_m.as_tuple(), point)
+                           if point is not None else None),
+            sent=navigator.streamer.sent_count,
+            max_send_gap_ms=navigator.streamer.get_statistics()["max_gap_ms"],
+        )
+
+
+def _point_text(point):
+    if point is None:
+        return "None"
+    x, y, z = point
+    return f"Vector3(x={x}, y={y}, z={z})"
+
+
+class LineConsole:
+    """Legacy, canonical-TTY adapter. Full-screen/key input is a later phase.
+
+    The caller continues to own polling deadlines, safety and stage acceptance.
+    This adapter reads only after a zero-timeout readiness check and does not
+    queue commands or perform any navigation action.
+    """
+
+    def __init__(self, *, stdin=None, output=None, select_fn=None):
+        self.stdin = sys.stdin if stdin is None else stdin
+        self.output = sys.stdout if output is None else output
+        self.select_fn = select.select if select_fn is None else select_fn
+        self.last_phase = None
+        self.next_report_ns = 0
+
+    def poll_command(self):
+        if not self.select_fn([self.stdin], [], [], 0)[0]:
+            return None
+        return parse_command(self.stdin.readline())
+
+    def report(self, navigator, follower, *, now_ns):
+        phase = navigator.fsm.phase.value
+        if phase != self.last_phase:
+            print("[PHASE]", phase, file=self.output)
+            if phase == "WAIT_OFFBOARD":
+                print("[ACTION] Manually switch follower to Offboard",
+                      file=self.output)
+            if (phase == "HOLD" and navigator.entry is not None
+                    and self.last_phase is not None):
+                print("[ACTION] 'next' confirms the next stage when target is reached",
+                      file=self.output)
+            self.last_phase = phase
+
+        if now_ns < self.next_report_ns:
+            return
+        status = RelativeStatus.capture(navigator, follower)
+        print("Stage:", status.active_stage, "Next:", status.next_stage,
+              "Within:", status.within, "Destination:", _point_text(status.destination),
+              "Point:", _point_text(status.point), "PointCount:", status.point_count,
+              "PointErrorM:", (round(status.point_error_m, 3)
+                              if status.point_error_m is not None else None),
+              "Sent:", status.sent,
+              "MaxSendGapMs:", round(status.max_send_gap_ms, 3),
+              file=self.output, flush=True)
+        self.next_report_ns = now_ns + 1_000_000_000
