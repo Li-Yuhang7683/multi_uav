@@ -28,8 +28,8 @@ class YawArrivalDetector:
         self,
         target_yaw_rad: float,
         *,
-        tolerance_rad=math.radians(5.0),
-        rate_limit_rad_s=math.radians(5.0),
+        tolerance_rad=math.radians(15.0),
+        rate_limit_rad_s=math.radians(15.0),
         dwell_s=1.0,
         max_gap_ms=100.0,
     ):
