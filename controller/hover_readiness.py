@@ -13,6 +13,8 @@ class HoverReadiness:
         max_speed_mps=0.05,
         max_displacement_m=0.05,
         max_gap_ms=100.0,
+        *,
+        position_rejection_reason="POSITION_OUT_OF_BOUNDS",
     ):
         values = (
             dwell_s,
@@ -29,6 +31,7 @@ class HoverReadiness:
         self.max_displacement_m = max_displacement_m
         self.max_gap_ns = int(max_gap_ms * 1e6)
 
+        self.position_rejection_reason = position_rejection_reason
         self.last_rejection = "NONE"
         self.reset()
 
@@ -92,7 +95,7 @@ class HoverReadiness:
                 reasons.append("SAFETY_NOT_READY")
 
             if position_check.accepted is not True:
-                reasons.append("POSITION_OUT_OF_BOUNDS")
+                reasons.append(self.position_rejection_reason)
 
             return self.reject("|".join(reasons))
 

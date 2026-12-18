@@ -2,7 +2,7 @@
 
 This is a pre-entry readiness check only. It has no transport, flight
 authorization, or mode/arming authority. The existing single-aircraft detector
-and target guard supply all thresholds; no new flight parameter is introduced.
+and coordinate validator supply the checks; no new flight parameter is introduced.
 """
 from controller.hover_readiness import HoverReadiness
 
@@ -10,8 +10,8 @@ from controller.hover_readiness import HoverReadiness
 class AirborneEntryReadiness:
     def __init__(self, guard):
         self.guard = guard
-        self.leader_hover = HoverReadiness()
-        self.follower_hover = HoverReadiness()
+        self.leader_hover = HoverReadiness(position_rejection_reason="POSITION_COORDINATES_INVALID")
+        self.follower_hover = HoverReadiness(position_rejection_reason="POSITION_COORDINATES_INVALID")
 
     def update(self, *, leader_state, leader_feedback, leader_safety,
                follower_state, follower_feedback, follower_safety, now_ns):

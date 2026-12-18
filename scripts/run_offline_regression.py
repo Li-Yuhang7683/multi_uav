@@ -38,6 +38,7 @@ CASES = (
     "tests/test_relative_tui.py",
     "tests/test_airborne_entry_readiness.py",
     "tests/test_airborne_hover_check.py",
+    "tests/test_relative_manual_site.py",
 )
 
 

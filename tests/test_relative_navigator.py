@@ -10,7 +10,7 @@ from controller.offboard_state_machine import OffboardPhase
 from formation.relative_preview import IllustrativePose
 from formation.relative_task import MixedReviewPlan,HorizontalOffset,RelativeWaypoint
 from formation.relative_sequence import MixedReviewStatus
-from safety.target_guard import FlightBounds,TargetGuard
+from safety.relative_coordinate_validator import RelativeCoordinateValidator
 from state.coordinate_transform import CoordinateTransform
 from state.vehicle_state import DataTimestamp, Vector3, WorldKinematicState
 from state.yaw_state import yaw_error
@@ -26,7 +26,7 @@ class RelativeNavigatorTests(unittest.TestCase):
         self.plan=MixedReviewPlan("body_5","body_4","WORLD_FLU",0,1,HorizontalOffset(1,0),
                                   .5,(RelativeWaypoint(1,1,.5,20),))
         self.transform=CoordinateTransform(0,Vector3(0,0,0))
-        self.guard=TargetGuard(FlightBounds(Vector3(-10,-10,-10),Vector3(10,10,10),0))
+        self.guard=RelativeCoordinateValidator()
         self.records=[]
         def sender(x,y,z,*,yaw):
             self.records.append((Vector3(x,-y,-z),-yaw))
@@ -304,18 +304,20 @@ class RelativeNavigatorTests(unittest.TestCase):
               "--upper-height","1.3","--first-xy",".5","0","--lower-height",".5",
               "--yaw-deg","90","--speed",".3","--yaw-rate","20",
               "--tolerance",".05",".03","5","--feedback-age-ms","200",
-              "--heading-confirmed"]
+              "--heading-confirmed","--site-confirmed"]
         with patch("scripts.run_uav_relative_target.execute_session") as execute, \
              patch("communication.fleet_manager.FleetManager.open",side_effect=AssertionError("No UDP")):
             main(args+["--flight-test"])
             execute.assert_called_once()
-            self.assertTrue(execute.call_args.args[5].flight_test)
-            self.assertFalse(execute.call_args.args[5].execute)
-            self.assertAlmostEqual(execute.call_args.args[3].bounds.safe_maximum.z,1.95)
+            self.assertTrue(execute.call_args.args[4].flight_test)
+            self.assertFalse(execute.call_args.args[4].execute)
+            self.assertTrue(execute.call_args.args[4].site_confirmed)
+            self.assertIsInstance(execute.call_args.args[3],RelativeCoordinateValidator)
             with self.assertRaisesRegex(RuntimeError,"transmission locked"):
                 main(args+["--execute"])
         parsed=parse_args(args+["--flight-test"])
         for field,value in (("leader_on_ground",False),("heading_confirmed",False),
+                            ("site_confirmed",False),
                             ("waypoint",[[0,0,.5,0]]),("feedback_age_ms",3000),
                             ("speed",.31),("yaw_rate",31)):
             invalid=SimpleNamespace(**vars(parsed))
@@ -324,12 +326,12 @@ class RelativeNavigatorTests(unittest.TestCase):
                 validate_execution_request(invalid)
 
     def test_airborne_hover_endpoints_use_live_leader_height(self):
-        guard = TargetGuard(FlightBounds(Vector3(-3,-3,0),Vector3(3,3,2),.05))
+        guard = RelativeCoordinateValidator()
         plan = replace(self.plan,upper_height_m=1.3)
-        leader = replace(self.leader,position_m=Vector3(0,0,.8))
+        leader = replace(self.leader,position_m=Vector3(0,0,1))
         follower = replace(self.follower,position_m=Vector3(-1,0,.5))
-        with self.assertRaisesRegex(RuntimeError,"ASCEND:.*TARGET_Z_ABOVE_MAX"):
-            check_hover_endpoints(plan,leader,follower,guard)
+        check_hover_endpoints(plan,leader,follower,guard)
+        self.assertAlmostEqual(dict(preview_ground_endpoints(plan,leader,follower))["ASCEND"].world_position_m.z,2.3)
         leader = replace(leader,position_m=Vector3(0,0,.6))
         check_hover_endpoints(plan,leader,follower,guard)
         plan = replace(plan,upper_height_m=.3,lower_height_m=.1)
@@ -344,7 +346,7 @@ class RelativeNavigatorTests(unittest.TestCase):
         args=parse_args(["--leader","body_5","--follower","body_4",
                          "--upper-height","1","--first-xy","1","0",
                          "--lower-height",".5","--feedback-age-ms","200",
-                         "--heading-confirmed","--execute"])
+                         "--heading-confirmed","--site-confirmed","--execute"])
         clock=SimpleNamespace(now=1_000_000_000,polls=0)
         def poll(**kwargs):
             clock.now+=50_000_000
@@ -378,9 +380,9 @@ class RelativeNavigatorTests(unittest.TestCase):
              patch.object(runner,"prepare_pair"), \
              patch.object(runner,"read_pair",side_effect=read_pair), \
              patch.object(runner,"RelativeNavigator",return_value=nav), \
-             patch.object(runner,"evaluate_flight_authorization",return_value=SimpleNamespace(authorized=True)):
+             patch.object(runner,"evaluate_relative_flight_authorization",return_value=SimpleNamespace(authorized=True)):
             with self.assertRaisesRegex(RuntimeError,"OFFLINE_ENTRY_REACHED"):
-                runner.execute_session(fleet,world,self.plan,self.guard,True,args,self.nav.limits)
+                runner.execute_session(fleet,world,self.plan,self.guard,args,self.nav.limits)
         nav.start.assert_called_once()
         nav.stop.assert_called_once()
         fleet.close.assert_called_once()
@@ -391,7 +393,7 @@ class RelativeNavigatorTests(unittest.TestCase):
         args=["--leader","body_5","--follower","body_4",
               "--upper-height","1","--first-xy",".5","0","--lower-height",".5",
               "--speed",".3","--yaw-rate","20","--tolerance",".05",".03","5",
-              "--feedback-age-ms","200","--heading-confirmed","--console","tui"]
+              "--feedback-age-ms","200","--heading-confirmed","--site-confirmed","--console","tui"]
         with patch("communication.fleet_manager.FleetManager.open",
                    side_effect=AssertionError("No UDP")):
             with self.assertRaisesRegex(RuntimeError,"transmission locked"):
@@ -399,11 +401,12 @@ class RelativeNavigatorTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError,"requires ground leader"):
                 main(args+["--flight-test"])
 
-    def test_trial_endpoints_rechecked_from_current_pose(self):
+    def test_trial_endpoints_rechecked_without_fixed_world_bounds(self):
         check_trial_endpoints(self.plan,self.leader,self.follower,self.guard)
         leader=replace(self.leader,position_m=Vector3(0,0,9.5))
-        with self.assertRaisesRegex(RuntimeError,"ASCEND"):
-            check_trial_endpoints(self.plan,leader,self.follower,self.guard)
+        check_trial_endpoints(self.plan,leader,self.follower,self.guard)
+        target=dict(preview_ground_endpoints(self.plan,leader,self.follower))["ASCEND"]
+        self.assertAlmostEqual(target.world_position_m.z,10.5)
 
 
 if __name__=="__main__":

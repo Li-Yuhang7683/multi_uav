@@ -3,7 +3,7 @@ from types import SimpleNamespace
 import unittest
 
 from controller.airborne_entry_readiness import AirborneEntryReadiness
-from safety.target_guard import FlightBounds, TargetGuard
+from safety.relative_coordinate_validator import RelativeCoordinateValidator
 from state.vehicle_state import DataTimestamp, Vector3, WorldKinematicState
 
 
@@ -22,7 +22,7 @@ def feedback(**overrides):
 
 class AirborneEntryTests(unittest.TestCase):
     def setUp(self):
-        guard = TargetGuard(FlightBounds(Vector3(-3,-3,0),Vector3(3,3,2),.05))
+        guard = RelativeCoordinateValidator()
         self.gate = AirborneEntryReadiness(guard)
         self.start = 1_000_000_000
         self.now = self.start
@@ -88,11 +88,11 @@ class AirborneEntryTests(unittest.TestCase):
                 self.assertFalse(self.gate.leader_hover.stable)
                 self.assertTrue(self.gate.follower_hover.stable)
 
-    def test_stale_sample_bounds_and_estimator_reject(self):
+    def test_stale_sample_coordinates_and_estimator_reject(self):
         for overrides,reason in (
             (dict(leader_age_ns=150_000_000),"SAMPLE_STALE"),
-            (dict(leader_pos=Vector3(0,0,2.1)),"POSITION_OUT_OF_BOUNDS"),
-            (dict(leader_frame="UNKNOWN"),"POSITION_OUT_OF_BOUNDS"),
+            (dict(leader_pos=Vector3(0,0,float("nan"))),"POSITION_COORDINATES_INVALID"),
+            (dict(leader_frame="UNKNOWN"),"POSITION_COORDINATES_INVALID"),
             (dict(leader_safe=False),"SAFETY_NOT_READY")):
             with self.subTest(overrides=overrides):
                 self.gate.leader_hover.reset()
@@ -101,6 +101,12 @@ class AirborneEntryTests(unittest.TestCase):
                 self.now+=50_000_000
                 self.assertFalse(self.sample(**overrides))
                 self.assertIn(reason,self.gate.leader_hover.last_rejection)
+
+    def test_high_finite_hover_has_no_artificial_ceiling(self):
+        for i in range(41):
+            self.now=self.start+i*50_000_000
+            self.assertEqual(self.sample(leader_pos=Vector3(0,0,1),
+                                         follower_pos=Vector3(-1,0,2.3)),i==40)
 
     def test_duplicate_samples_cannot_create_dwell(self):
         for i in range(51):

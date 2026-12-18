@@ -21,10 +21,10 @@ from controller.relative_navigator import RelativeNavigator, RelativeLimits, TAR
 from formation.relative_preview import IllustrativePose, illustrate_reference
 from formation.relative_task import MixedReviewPlan, HorizontalOffset, RelativeWaypoint
 from safety.safety_monitor import SafetyMonitor
-from safety.target_guard import TargetGuard
+from safety.relative_coordinate_validator import RelativeCoordinateValidator
+from safety.relative_flight_authorization import evaluate_relative_flight_authorization
 from scripts.relative_console import LineConsole, OperatorCommand
 from scripts.relative_tui import TerminalConsole
-from scripts.run_body_4 import load_flight_bounds, evaluate_flight_authorization
 from scripts.run_uav_target import HANDOVER_VERIFIED, RESET_INTERLOCK_TESTED
 from state.state_manager import StateManager
 from state.world_state_manager import WorldStateManager
@@ -51,6 +51,8 @@ def parse_args(argv=None):
     p.add_argument("--tolerance", type=float, nargs=3, metavar=("XY_M","Z_M","YAW_DEG"))
     p.add_argument("--feedback-age-ms", type=float)
     p.add_argument("--heading-confirmed", action="store_true")
+    p.add_argument("--site-confirmed", action="store_true",
+                   help="Operator confirms physical flight area and clearance; no software geofence")
     p.add_argument("--console", choices=("line", "tui"), default="line",
                    help="Operator interface: legacy lines or fixed TUI (N + Enter, Q)")
     mode = p.add_mutually_exclusive_group()
@@ -177,13 +179,15 @@ def validate_execution_request(args):
                 or args.yaw_rate is None or not math.isfinite(args.yaw_rate)
                 or not 0 < args.yaw_rate <= 30):
             raise ValueError("First flight test requires explicit speed <= 0.3 m/s and yaw rate <= 30 deg/s")
+    if (args.execute or args.flight_test) and args.site_confirmed is not True:
+        raise RuntimeError("Manual physical site confirmation required for flight")
 
 
-def execute_session(fleet, world, plan, guard, verified, args, limits):
+def execute_session(fleet, world, plan, guard, args, limits):
     validate_execution_request(args)
     if not (args.execute or args.flight_test):
         raise RuntimeError("Explicit execution request required")
-    if not (args.heading_confirmed and verified is True and sys.stdin.isatty()
+    if not (args.heading_confirmed and args.site_confirmed is True and sys.stdin.isatty()
             and all(HANDOVER_VERIFIED.get(n) is True for n in fleet.vehicle_names)):
         raise RuntimeError("Original flight authorization requirements not met")
     console = (TerminalConsole(plan.leader_vehicle_id, plan.follower_vehicle_id)
@@ -191,7 +195,8 @@ def execute_session(fleet, world, plan, guard, verified, args, limits):
     if isinstance(console, TerminalConsole):
         console.validate_terminal()
     monitor = SafetyMonitor()
-    hover = HoverReadiness() if args.leader_on_ground else None
+    hover = (HoverReadiness(position_rejection_reason="POSITION_COORDINATES_INVALID")
+             if args.leader_on_ground else None)
     airborne_entry = (None if args.leader_on_ground
                       else AirborneEntryReadiness(guard))
     client = fleet.get_client(plan.follower_vehicle_id)
@@ -233,8 +238,8 @@ def execute_session(fleet, world, plan, guard, verified, args, limits):
             if leader_reference_ready(lf,on_ground=args.leader_on_ground) and hover_ready:
                 if args.flight_test or not args.leader_on_ground:
                     check_hover_endpoints(plan,leader,follower,guard)
-                auth = evaluate_flight_authorization(fs,ff,fc,guard.check_target(fs.world.position),
-                    verified,heading_confirmed=args.heading_confirmed,
+                auth = evaluate_relative_flight_authorization(fs,ff,fc,guard.check_target(fs.world.position),
+                    site_confirmed=args.site_confirmed,heading_confirmed=args.heading_confirmed,
                     manual_authorized=args.execute or args.flight_test,
                     reset_monitor_verified=RESET_INTERLOCK_TESTED,
                     handover_verified=HANDOVER_VERIFIED[plan.follower_vehicle_id],stable_hover=True)
@@ -309,10 +314,10 @@ def check_trial_endpoints(plan, leader, follower, guard):
 
 
 def check_hover_endpoints(plan, leader, follower, guard):
-    """Review endpoints from measured pre-entry poses, using existing bounds.
+    """Review coordinate integrity and the meaning of the ASCEND stage.
 
-    This is not a path or clearance check and does not replace the navigator's
-    live target guard or the explicit execution lock.
+    No physical-space bounds are checked. The operator owns path/clearance
+    assessment. The explicit execution lock remains independent.
     """
     check_trial_endpoints(plan,leader,follower,guard)
     if leader.position_m.z + plan.upper_height_m <= follower.position_m.z:
@@ -338,12 +343,12 @@ def check_ground(fleet, world, plan, guard, age_ms):
             accepted = accepted and check.accepted
             print(stage,"WORLD:",target.world_position_m.as_tuple(),
                   "YawDeg:",math.degrees(target.world_yaw_rad),
-                  "Bounds:", "PASS" if check.accepted else "|".join(check.reasons))
+                  "Coordinates:", "PASS" if check.accepted else "|".join(check.reasons))
         stats = fleet.get_statistics()
         print("Position targets sent:", {
             n:stats[n].get("TX_LOCAL_POSITION_TARGET",0) for n in fleet.vehicle_names})
         if not accepted:
-            raise RuntimeError("One or more illustrative endpoints outside existing bounds")
+            raise RuntimeError("One or more illustrative endpoints have invalid coordinates")
         print("[PASS] Actual ground poses and illustrative endpoints; no flight commands")
     finally:
         fleet.close()
@@ -402,7 +407,7 @@ def check_airborne(fleet, world, plan, guard, age_ms):
             result = guard.check_target(target.world_position_m)
             print(stage,"WORLD:",target.world_position_m.as_tuple(),
                   "YawDeg:",math.degrees(target.world_yaw_rad),
-                  "Bounds:","PASS" if result.accepted else "|".join(result.reasons))
+                  "Coordinates:","PASS" if result.accepted else "|".join(result.reasons))
         check_hover_endpoints(plan,leader,follower,guard)
     finally:
         # Report position transmission counts on both success and failure.
@@ -422,8 +427,7 @@ def main(argv=None):
     args = parse_args(argv)
     plan = make_plan(args)
     validate_execution_request(args)
-    bounds,verified = load_flight_bounds()
-    guard = TargetGuard(bounds)
+    guard = RelativeCoordinateValidator()
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp)/"vehicles.json"
         make_pair_config(path,plan)
@@ -432,6 +436,7 @@ def main(argv=None):
         if world.world_frame!="WORLD_FLU" or any(not world.has_calibration(n) for n in fleet.vehicle_names):
             raise RuntimeError("Both calibrated WORLD_FLU transforms required")
         print("Mission: RELATIVE_MULTI_TARGET")
+        print("Physical flight area: OPERATOR MANAGED; software XYZ geofence disabled")
         print(f"Pose sampling / setpoint stream: {TARGET_UPDATE_HZ:g} Hz nominal (50 ms)")
         print(f"Short waypoint: {POINT_STEP_M*100:g} cm; replan only on measured arrival")
         print("Leader:",plan.leader_vehicle_id,"Follower:",plan.follower_vehicle_id)
@@ -463,7 +468,7 @@ def main(argv=None):
         limits=RelativeLimits(args.speed,math.radians(args.yaw_rate),xy,z,math.radians(yaw))
         if args.flight_test:
             print("[TEST] Ground leader only; relative flight not verified")
-        execute_session(fleet,world,plan,guard,verified,args,limits)
+        execute_session(fleet,world,plan,guard,args,limits)
 
 
 if __name__ == "__main__":

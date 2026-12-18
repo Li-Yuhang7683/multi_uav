@@ -9,7 +9,7 @@ import unittest
 from controller.flight_feedback import FlightFeedback
 from formation.relative_preview import IllustrativePose
 from formation.relative_task import MixedReviewPlan, HorizontalOffset
-from safety.target_guard import FlightBounds, TargetGuard
+from safety.relative_coordinate_validator import RelativeCoordinateValidator
 from scripts import run_uav_relative_target as runner
 from state.vehicle_state import DataTimestamp, Vector3, WorldKinematicState
 
@@ -20,7 +20,7 @@ class AirborneHoverCheckTests(unittest.TestCase):
                                   HorizontalOffset(.5,0),.3,())
         self.leader=IllustrativePose("body_5","WORLD_FLU",Vector3(0,0,.6),0)
         self.follower=IllustrativePose("body_4","WORLD_FLU",Vector3(-1,0,.5),0)
-        self.guard=TargetGuard(FlightBounds(Vector3(-3,-3,0),Vector3(3,3,2),.05))
+        self.guard=RelativeCoordinateValidator()
         self.clock=SimpleNamespace(now=1_000_000_000,polls=0)
         self.fb=FlightFeedback(True,True,False,3,0,"POSCTL",True,True)
         self.fleet=SimpleNamespace(vehicle_names=("body_4","body_5"),
@@ -79,15 +79,22 @@ class AirborneHoverCheckTests(unittest.TestCase):
         self.fleet.close.assert_called_once()
         self.assertNotIn("[PASS] Dual Position hover",self.output.getvalue())
 
-    def test_out_of_bounds_endpoint_rejected_without_transmission(self):
-        # A 1m leader plus 1.3m above it exceeds the existing 1.95m limit.
+    def test_high_finite_endpoint_review_without_transmission(self):
+        # Coordinate validation has no fixed spatial ceiling; this does not
+        # assert that 2.3 m is safe in the physical flight area.
         self.plan=replace(self.plan,upper_height_m=1.3)
         self.leader=replace(self.leader,position_m=Vector3(0,0,1))
-        with self.assertRaisesRegex(RuntimeError,"ASCEND:.*TARGET_Z_ABOVE_MAX"):
+        self.run_check()
+        self.fleet.close.assert_called_once()
+        self.assertIn("ASCEND WORLD: (-1, 0, 2.3)",self.output.getvalue())
+        self.assertIn("Position targets sent: {'body_4': 0, 'body_5': 0}",self.output.getvalue())
+        self.assertIn("[PASS] Dual Position hover",self.output.getvalue())
+
+    def test_ascend_semantics_still_reject_below_current_hover(self):
+        self.follower=replace(self.follower,position_m=Vector3(-1,0,2.3))
+        with self.assertRaisesRegex(RuntimeError,"not above current hover"):
             self.run_check()
         self.fleet.close.assert_called_once()
-        self.assertIn("TARGET_Z_ABOVE_MAX",self.output.getvalue())
-        self.assertIn("Position targets sent: {'body_4': 0, 'body_5': 0}",self.output.getvalue())
         self.assertNotIn("[PASS] Dual Position hover",self.output.getvalue())
 
     def test_nonzero_position_counter_cannot_report_pass(self):
