@@ -250,6 +250,18 @@ class RelativeNavigatorTests(unittest.TestCase):
                 main(args+["--execute"])
 
 
+    def test_console_choice_preserves_preview_and_execution_lock(self):
+        args=["--leader","body_5","--follower","body_4","--leader-on-ground",
+              "--upper-height","1","--first-xy","1","0","--lower-height",".5"]
+        self.assertEqual(parse_args(args).console,"line")
+        self.assertEqual(parse_args(args+["--console","tui"]).console,"tui")
+        with patch("communication.fleet_manager.FleetManager.open",side_effect=AssertionError("No UDP")), \
+             patch("scripts.run_uav_relative_target.TerminalConsole.open",side_effect=AssertionError("No TUI")):
+            main(args+["--console","tui"])
+            with self.assertRaisesRegex(RuntimeError,"transmission locked"):
+                main(args+["--console","tui","--execute"])
+
+
     def test_new_short_point_requires_position_sample_after_generation(self):
         self.enter()
         for stage in ("ALIGN_YAW","ASCEND","TRANSIT","DESCEND","P1"):

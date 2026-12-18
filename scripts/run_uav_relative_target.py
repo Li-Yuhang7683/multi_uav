@@ -22,6 +22,7 @@ from formation.relative_task import MixedReviewPlan, HorizontalOffset, RelativeW
 from safety.safety_monitor import SafetyMonitor
 from safety.target_guard import TargetGuard
 from scripts.relative_console import LineConsole, OperatorCommand
+from scripts.relative_tui import TerminalConsole
 from scripts.run_body_4 import load_flight_bounds, evaluate_flight_authorization
 from scripts.run_uav_target import HANDOVER_VERIFIED, RESET_INTERLOCK_TESTED
 from state.state_manager import StateManager
@@ -49,6 +50,8 @@ def parse_args(argv=None):
     p.add_argument("--tolerance", type=float, nargs=3, metavar=("XY_M","Z_M","YAW_DEG"))
     p.add_argument("--feedback-age-ms", type=float)
     p.add_argument("--heading-confirmed", action="store_true")
+    p.add_argument("--console", choices=("line", "tui"), default="line",
+                   help="Operator interface: legacy lines or fixed TUI (N + Enter, Q)")
     mode = p.add_mutually_exclusive_group()
     mode.add_argument("--execute", action="store_true")
     mode.add_argument("--flight-test", action="store_true",
@@ -174,6 +177,10 @@ def execute_session(fleet, world, plan, guard, verified, args, limits):
     if not (args.heading_confirmed and verified is True and sys.stdin.isatty()
             and all(HANDOVER_VERIFIED.get(n) is True for n in fleet.vehicle_names)):
         raise RuntimeError("Original flight authorization requirements not met")
+    console = (TerminalConsole(plan.leader_vehicle_id, plan.follower_vehicle_id)
+               if args.console == "tui" else LineConsole())
+    if isinstance(console, TerminalConsole):
+        console.validate_terminal()
     monitor = SafetyMonitor()
     hover = HoverReadiness()
     client = fleet.get_client(plan.follower_vehicle_id)
@@ -221,7 +228,8 @@ def execute_session(fleet, world, plan, guard, verified, args, limits):
                 break
         else:
             raise RuntimeError("Position hover timeout")
-        console = LineConsole()
+        if isinstance(console, TerminalConsole):
+            console.open()
         while not nav.terminated:
             # Poll feedback continuously, but do not sleep past the next
             # 50 ms target/send deadline if there is no incoming telemetry.
@@ -241,13 +249,19 @@ def execute_session(fleet, world, plan, guard, verified, args, limits):
                        follower_sample_ns=fs.world.timestamp.receive_time_ns,
                        next_requested=command is OperatorCommand.NEXT)
             console.report(nav,follower,now_ns=now)
+        if isinstance(console, TerminalConsole):
+            console.close()
         print("Session result:",nav.reason)
         if nav.reason not in ("MODE_EXIT","OPERATOR_STOP"):
             raise RuntimeError("Relative session ended: "+nav.reason)
     finally:
-        nav.stop()
-        fleet.close()
-        print("[STOP] Position transmission stopped; use RC takeover / native failsafe")
+        try:
+            nav.stop()
+            fleet.close()
+        finally:
+            if isinstance(console, TerminalConsole):
+                console.close()
+            print("[STOP] Position transmission stopped; use RC takeover / native failsafe")
 
 
 def preview_ground_endpoints(plan, leader, follower):
