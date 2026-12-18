@@ -1,17 +1,27 @@
 """Independent hover readiness for two airborne Position aircraft.
 
 This is a pre-entry readiness check only. It has no transport, flight
-authorization, or mode/arming authority. The existing single-aircraft detector
-and coordinate validator supply the checks; no new flight parameter is introduced.
+authorization, or mode/arming authority. The existing hover detector uses
+dual-aircraft candidate motion limits; single-aircraft defaults are unchanged.
+These limits are not collision/clearance checks or flight validation.
 """
 from controller.hover_readiness import HoverReadiness
+
+
+# Candidate allowances for bounded hover motion with nearby aircraft.
+# Dwell, sample freshness, mode and coordinate integrity remain unchanged.
+DUAL_HOVER_MAX_SPEED_MPS = 0.15
+DUAL_HOVER_MAX_DISPLACEMENT_M = 0.10
 
 
 class AirborneEntryReadiness:
     def __init__(self, guard):
         self.guard = guard
-        self.leader_hover = HoverReadiness(position_rejection_reason="POSITION_COORDINATES_INVALID")
-        self.follower_hover = HoverReadiness(position_rejection_reason="POSITION_COORDINATES_INVALID")
+        limits = dict(max_speed_mps=DUAL_HOVER_MAX_SPEED_MPS,
+                      max_displacement_m=DUAL_HOVER_MAX_DISPLACEMENT_M,
+                      position_rejection_reason="POSITION_COORDINATES_INVALID")
+        self.leader_hover = HoverReadiness(**limits)
+        self.follower_hover = HoverReadiness(**limits)
 
     def update(self, *, leader_state, leader_feedback, leader_safety,
                follower_state, follower_feedback, follower_safety, now_ns):

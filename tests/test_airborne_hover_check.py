@@ -42,12 +42,12 @@ class AirborneHoverCheckTests(unittest.TestCase):
             return SimpleNamespace(world=WorldKinematicState(
                 position=pose.position_m,velocity=Vector3(speed,0,0),frame="WORLD_FLU",
                 transform_valid=True,timestamp=DataTimestamp(receive_time_ns=self.clock.now-offset)))
-        leader_speed=.2 if self.clock.polls<=10 else 0
+        leader_speed=.2 if self.clock.polls<=10 else .12
         leader_fb=(replace(self.fb,offboard=True,main_mode=6,mode_name="OFFBOARD")
                    if self.invalid_mode else self.fb)
         return ((self.leader,state(self.leader,leader_speed,10_000_000),
                  leader_fb,SimpleNamespace(ready=True)),
-                (self.follower,state(self.follower,0,0),
+                (self.follower,state(self.follower,.10,0),
                  self.fb,SimpleNamespace(ready=True)))
 
     def run_check(self):
@@ -68,6 +68,8 @@ class AirborneHoverCheckTests(unittest.TestCase):
         self.fleet.close.assert_called_once()
         self.assertIn("ASCEND WORLD: (-1, 0, 1.4)",self.output.getvalue())
         self.assertIn("ALIGN_YAW WORLD:",self.output.getvalue())
+        self.assertIn("Dual hover readiness: speed <= 0.15 m/s; displacement <= 0.10 m; "
+                      "dwell 2 s; feedback gap <= 100 ms",self.output.getvalue())
         self.assertIn("Position targets sent: {'body_4': 0, 'body_5': 0}",self.output.getvalue())
         self.assertIn("[PASS] Dual Position hover",self.output.getvalue())
         self.assertIn("[LOCKED]",self.output.getvalue())

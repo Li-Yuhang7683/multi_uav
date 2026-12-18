@@ -3,6 +3,7 @@ from types import SimpleNamespace
 import unittest
 
 from controller.airborne_entry_readiness import AirborneEntryReadiness
+from controller.hover_readiness import HoverReadiness
 from safety.relative_coordinate_validator import RelativeCoordinateValidator
 from state.vehicle_state import DataTimestamp, Vector3, WorldKinematicState
 
@@ -54,6 +55,38 @@ class AirborneEntryTests(unittest.TestCase):
         # Distinct position timestamps are allowed; no synchronization barrier.
         self.assertNotEqual(self.gate.leader_hover.last_sample_ns,
                             self.gate.follower_hover.last_sample_ns)
+
+    def test_dual_hover_candidate_limits_leave_single_defaults_unchanged(self):
+        single = HoverReadiness()
+        self.assertEqual(single.max_speed_mps, .05)
+        self.assertEqual(single.max_displacement_m, .05)
+        for detector in (self.gate.leader_hover, self.gate.follower_hover):
+            self.assertEqual(detector.max_speed_mps, .15)
+            self.assertEqual(detector.max_displacement_m, .10)
+            self.assertEqual(detector.dwell_ns, single.dwell_ns)
+            self.assertEqual(detector.max_gap_ns, single.max_gap_ns)
+
+    def test_bounded_dual_hover_motion_still_requires_full_dwell(self):
+        # Model bounded position motion and nonzero reported speed, rather
+        # than requiring the two aircraft to remain at exact points.
+        for i in range(41):
+            self.now=self.start+i*50_000_000
+            shift=.08 * min(i/20, (40-i)/20)
+            self.assertEqual(self.sample(
+                leader_speed=.12, follower_speed=.10,
+                leader_pos=Vector3(shift,0,.6),
+                follower_pos=Vector3(-1,-shift,.5)), i==40)
+
+    def test_motion_outside_candidate_limits_resets_readiness(self):
+        self.stable()
+        self.now+=50_000_000
+        self.assertFalse(self.sample(leader_speed=.151))
+        self.assertIn("SPEED_HIGH",self.gate.leader_hover.last_rejection)
+        self.assertTrue(self.gate.follower_hover.stable)
+        self.now+=50_000_000
+        self.assertFalse(self.sample(follower_pos=Vector3(-1,.101,.5)))
+        self.assertIn("DISPLACEMENT_HIGH",self.gate.follower_hover.last_rejection)
+        self.assertFalse(self.gate.follower_hover.stable)
 
     def test_moving_leader_cannot_borrow_follower_dwell(self):
         for i in range(41):

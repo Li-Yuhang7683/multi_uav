@@ -365,6 +365,11 @@ def check_airborne(fleet, world, plan, guard, age_ms):
     fleet.open()
     try:
         prepare_pair(world,fleet,plan,monitor,age_ms)
+        detector = entry.leader_hover
+        print(f"Dual hover readiness: speed <= {detector.max_speed_mps:.2f} m/s; "
+              f"displacement <= {detector.max_displacement_m:.2f} m; "
+              f"dwell {detector.dwell_ns/1e9:g} s; "
+              f"feedback gap <= {detector.max_gap_ns/1e6:g} ms")
         print("[ACTION] Dual manual Position hover review; no Offboard or setpoints")
         deadline = time.monotonic()+60
         next_report_ns = 0
