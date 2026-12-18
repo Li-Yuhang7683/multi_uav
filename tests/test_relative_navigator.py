@@ -362,57 +362,154 @@ class RelativeNavigatorTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError,"not above current hover"):
             check_hover_endpoints(plan,leader,follower,guard)
 
-    def test_airborne_entry_session_waits_for_both_hover_detectors(self):
-        # Exercise the real entry loop and gate with a synthetic clock/fleet.
-        # The production execution lock is bypassed only inside this mock
-        # harness; there are no real clients, UDP sockets, or position sends.
-        args=parse_args(["--leader","body_5","--follower","body_4",
-                         "--upper-height","1","--first-xy","1","0",
-                         "--lower-height",".5","--feedback-age-ms","200",
-                         "--heading-confirmed","--site-confirmed","--execute"])
+    @staticmethod
+    def airborne_trial_args():
+        return ["--leader","body_5","--follower","body_4",
+                "--upper-height","1.3","--first-xy","2","0","--lower-height",".5",
+                "--yaw-deg","90","--speed",".3","--yaw-rate","20",
+                "--tolerance",".05",".03","5","--feedback-age-ms","200",
+                "--heading-confirmed","--site-confirmed","--console","tui"]
+
+    def test_airborne_trial_request_is_explicit_and_narrow(self):
+        args=self.airborne_trial_args()
+        with patch.object(runner,"execute_session") as execute, \
+             patch("communication.fleet_manager.FleetManager.open",side_effect=AssertionError("No UDP")):
+            main(args+["--airborne-flight-test"])
+            execute.assert_called_once()
+            request=execute.call_args.args[4]
+            self.assertTrue(request.airborne_flight_test)
+            self.assertFalse(request.execute)
+            self.assertFalse(request.flight_test)
+            self.assertEqual(execute.call_args.args[2],runner.make_plan(request))
+            self.assertEqual(execute.call_args.args[5],runner.make_reference_limits(request))
+        parsed=parse_args(args+["--airborne-flight-test"])
+        for field,value in (
+            ("leader_on_ground",True),("leader","body_4"),("follower","body_5"),
+            ("first_xy",[.5,0]),("upper_height",2),("lower_height",.3),("yaw_deg",0),
+            ("waypoint",[[0,0,.5,0]]),("console","line"),
+            ("heading_confirmed",False),("site_confirmed",False),
+            ("feedback_age_ms",201),("speed",.31),("yaw_rate",21),
+            ("tolerance",None),("tolerance",[.051,.03,5]),
+            ("tolerance",[.05,.031,5]),("tolerance",[.05,.03,5.1]),
+            ("tolerance",[0,.03,5])):
+            invalid=SimpleNamespace(**{**vars(parsed),field:value})
+            with self.subTest(field=field,value=value), self.assertRaises((ValueError,RuntimeError)):
+                validate_execution_request(invalid)
+
+    def test_airborne_trial_session_uses_real_navigator_and_follower_only(self):
+        self.run_airborne_trial(lose_leader=False)
+
+    def test_airborne_trial_leader_mode_loss_stops_before_next_send(self):
+        self.run_airborne_trial(lose_leader=True)
+
+    def run_airborne_trial(self, *, lose_leader):
+        # Full actual runner, authorization, hover detectors and reference
+        # generator. Only transport/telemetry, clock, and operator are synthetic.
+        # No execution lock override and no real messages or terminal access.
+        args=parse_args(self.airborne_trial_args()+["--airborne-flight-test"])
+        plan=runner.make_plan(args)
+        limits=runner.make_reference_limits(args)
         clock=SimpleNamespace(now=1_000_000_000,polls=0)
-        def poll(**kwargs):
+        holder={}
+        records=[]
+        stages=[]
+        loss_count=[]
+        leader=self.leader
+        follower=self.follower
+        def poll(**unused):
             clock.now+=50_000_000
             clock.polls+=1
+            self.assertLess(clock.polls,1500)
             return ()
-        client=Mock()
+        def sender(x,y,z,*,yaw):
+            records.append((clock.now,Vector3(x,-y,-z),-yaw))
+            return True
+        client=SimpleNamespace(send_local_position_target=Mock(side_effect=sender))
         fleet=SimpleNamespace(vehicle_names=("body_4","body_5"),
                               open=Mock(),close=Mock(),
                               get_client=Mock(return_value=client),poll=poll)
         world=SimpleNamespace(transforms={"body_4":self.transform},update_many=Mock())
+        def navigator(*args):
+            nav=RelativeNavigator(*args)
+            holder["nav"]=nav
+            return nav
         def read_pair(*unused):
-            leader_velocity=Vector3(.2 if clock.polls<=41 else 0,0,0)
-            def sample(pose,vel,time_ns):
-                return SimpleNamespace(world=WorldKinematicState(
-                    position=pose.position_m,velocity=vel,frame="WORLD_FLU",
-                    transform_valid=True,timestamp=DataTimestamp(receive_time_ns=time_ns)))
-            return ((self.leader,sample(self.leader,leader_velocity,clock.now-10_000_000),
-                     self.fb(),SimpleNamespace(ready=True)),
-                    (self.follower,sample(self.follower,Vector3(0,0,0),clock.now),
-                     self.fb(),SimpleNamespace(ready=True)))
-        nav=Mock()
-        def entry(*unused,**kwargs):
-            self.assertEqual(clock.polls,82)  # leader's own 2.0 s stable dwell
-            raise RuntimeError("OFFLINE_ENTRY_REACHED")
-        nav.start.side_effect=entry
-        with patch.object(runner,"RELATIVE_EXECUTION_VERIFIED",True), \
-             patch.object(runner.sys,"stdin",SimpleNamespace(isatty=lambda:True)), \
+            nonlocal follower
+            nav=holder["nav"]
+            ready_to_enter=nav.fsm.phase is OffboardPhase.WAIT_OFFBOARD or nav.entry is not None
+            final=nav.sequence.status is MixedReviewStatus.FINAL_HOLD and nav.within
+            offboard=ready_to_enter and not final
+            if records and ready_to_enter:
+                _,pos,yaw=records[-1]
+                follower=replace(follower,position_m=pos,yaw_rad=yaw)
+            leader_lost=lose_leader and nav.entry is not None
+            if leader_lost:
+                loss_count.append(len(records))
+            # Leader takes longer to satisfy the dwell than follower.
+            leader_velocity=Vector3(.2 if clock.polls<=41 else .12,0,0)
+            def sample(pose,vel,stamp):
+                return SimpleNamespace(estimator=SimpleNamespace(heading_valid=True),
+                    world=WorldKinematicState(position=pose.position_m,velocity=vel,
+                        frame="WORLD_FLU",transform_valid=True,
+                        timestamp=DataTimestamp(receive_time_ns=stamp)))
+            return ((leader,sample(leader,leader_velocity,clock.now-10_000_000),
+                     self.fb(leader_lost),SimpleNamespace(ready=True)),
+                    (follower,sample(follower,Vector3(0,0,0),clock.now),
+                     self.fb(offboard),SimpleNamespace(ready=True)))
+        def operator():
+            nav=holder["nav"]
+            if nav.within and nav.sequence.next_stage is not None:
+                stages.append(nav.sequence.next_stage)
+                return runner.OperatorCommand.NEXT
+            return None
+        def verify_start(*args,**kwargs):
+            self.assertEqual(clock.polls,82)
+            self.assertEqual(len(records),0)
+            return real_nav_start(*args,**kwargs)
+        real_nav_start=RelativeNavigator.start
+        # Wrap the instance start without changing its authority checks.
+        def checked_start(nav,*args,**kwargs):
+            self.assertIs(holder["nav"],nav)
+            return verify_start(nav,*args,**kwargs)
+        with patch.object(runner.sys,"stdin",SimpleNamespace(isatty=lambda:True)), \
              patch.object(runner,"HANDOVER_VERIFIED",{"body_4":True,"body_5":True}), \
+             patch.object(runner,"RESET_INTERLOCK_TESTED",True), \
              patch.object(runner.time,"monotonic",lambda:clock.now/1e9), \
              patch.object(runner.time,"monotonic_ns",lambda:clock.now), \
-             patch.object(runner,"prepare_pair"), \
+             patch.object(runner,"prepare_pair",side_effect=read_pair), \
              patch.object(runner,"read_pair",side_effect=read_pair), \
-             patch.object(runner,"RelativeNavigator",return_value=nav), \
-             patch.object(runner,"evaluate_relative_flight_authorization",return_value=SimpleNamespace(authorized=True)):
-            with self.assertRaisesRegex(RuntimeError,"OFFLINE_ENTRY_REACHED"):
-                runner.execute_session(fleet,world,self.plan,self.guard,args,self.nav.limits)
-        nav.start.assert_called_once()
-        nav.stop.assert_called_once()
+             patch.object(runner,"RelativeNavigator",side_effect=navigator), \
+             patch.object(RelativeNavigator,"start",checked_start), \
+             patch.object(runner.TerminalConsole,"validate_terminal"), \
+             patch.object(runner.TerminalConsole,"open"), \
+             patch.object(runner.TerminalConsole,"close"), \
+             patch.object(runner.TerminalConsole,"report"), \
+             patch.object(runner.TerminalConsole,"poll_command",side_effect=operator):
+            self.assertFalse(runner.RELATIVE_EXECUTION_VERIFIED)
+            if lose_leader:
+                with self.assertRaisesRegex(RuntimeError,"Leader Position feedback lost"):
+                    runner.execute_session(fleet,world,plan,self.guard,args,limits)
+            else:
+                runner.execute_session(fleet,world,plan,self.guard,args,limits)
+        nav=holder["nav"]
+        self.assertTrue(nav.terminated)
+        self.assertFalse(nav.streamer.running)
         fleet.close.assert_called_once()
         fleet.get_client.assert_called_once_with("body_4")
-        client.send_local_position_target.assert_not_called()
+        self.assertGreater(len(records),0)
+        self.assertEqual(client.send_local_position_target.call_count,len(records))
+        if lose_leader:
+            self.assertEqual(len(loss_count),1)
+            self.assertEqual(len(records),loss_count[0])
+        else:
+            self.assertEqual(nav.reason,"MODE_EXIT")
+            self.assertEqual(stages,["ALIGN_YAW","ASCEND","TRANSIT","DESCEND"])
+            self.assertEqual(nav.target,Vector3(2,0,1.5))
+            self.assertLessEqual(math.dist(records[-1][1].as_tuple(),
+                                          nav.target.as_tuple()),.03)
+            self.assertEqual(nav.streamer.get_statistics()["max_gap_ms"],50)
 
-    def test_airborne_flight_modes_remain_locked(self):
+    def test_general_and_ground_entry_cannot_open_airborne_trial(self):
         args=["--leader","body_5","--follower","body_4",
               "--upper-height","1","--first-xy",".5","0","--lower-height",".5",
               "--speed",".3","--yaw-rate","20","--tolerance",".05",".03","5",

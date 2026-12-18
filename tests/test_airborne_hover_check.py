@@ -123,6 +123,10 @@ class AirborneHoverCheckTests(unittest.TestCase):
                 runner.main(args[:-2]+["--check-airborne"])
             with self.assertRaises(SystemExit), redirect_stderr(StringIO()):
                 runner.parse_args(args+["--check-airborne","--execute"])
+            with self.assertRaises(SystemExit), redirect_stderr(StringIO()):
+                runner.parse_args(args+["--check-airborne","--airborne-flight-test"])
+            with self.assertRaises(SystemExit), redirect_stderr(StringIO()):
+                runner.parse_args(args+["--flight-test","--airborne-flight-test"])
 
 
 if __name__=="__main__":

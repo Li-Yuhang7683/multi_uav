@@ -1,8 +1,8 @@
 """Dual-aircraft relative navigation entry.
 
-Default mode opens no sockets. General execution remains locked. An explicit,
-operator-supervised ground-leader first-flight test uses the actual follower
-session without asserting that relative flight or handover has been validated.
+Default mode opens no sockets. General execution remains locked. Separate,
+explicit operator-supervised ground and airborne leader trials use only the
+follower session; neither flag certifies flight or handover validation.
 """
 import argparse
 import json
@@ -59,6 +59,8 @@ def parse_args(argv=None):
     mode.add_argument("--execute", action="store_true")
     mode.add_argument("--flight-test", action="store_true",
                       help="Explicit first-flight test: disarmed ground leader, follower only")
+    mode.add_argument("--airborne-flight-test", action="store_true",
+                      help="Explicit narrow airborne leader trial; follower only")
     mode.add_argument("--check-ground", action="store_true",
                       help="Read actual disarmed poses and inspect planned endpoints; no setpoints")
     mode.add_argument("--check-airborne", action="store_true",
@@ -156,8 +158,21 @@ def leader_reference_ready(feedback, *, on_ground):
             and feedback.main_mode == 3)
 
 
+def execution_requested(args):
+    return args.execute or args.flight_test or args.airborne_flight_test
+
+
+def make_reference_limits(args):
+    if (args.speed is None or args.yaw_rate is None or args.tolerance is None
+            or args.feedback_age_ms is None or not math.isfinite(args.feedback_age_ms)
+            or args.feedback_age_ms <= 0):
+        raise ValueError("Explicit reference limits and feedback age required")
+    xy,z,yaw = args.tolerance
+    return RelativeLimits(args.speed,math.radians(args.yaw_rate),xy,z,math.radians(yaw))
+
+
 def validate_execution_request(args):
-    """Separate a narrow, explicit trial from general verified execution."""
+    """Keep initial trials distinct from general verified execution."""
     if args.check_airborne:
         if args.leader_on_ground:
             raise ValueError("Airborne check requires airborne leader reference")
@@ -169,24 +184,44 @@ def validate_execution_request(args):
     if args.flight_test:
         if not args.leader_on_ground or args.waypoint:
             raise RuntimeError("First flight test requires ground leader and initial four stages only")
+    if args.airborne_flight_test:
+        if args.leader_on_ground or args.waypoint:
+            raise RuntimeError("Airborne flight test requires airborne leader and initial four stages only")
+        # Scope the candidate to the pair and target reviewed by the operator.
+        # These are mission parameters, not physical clearance checks.
+        if ((args.leader,args.follower) != ("body_5","body_4")
+                or tuple(args.first_xy) != (2.0,0.0)
+                or (args.upper_height,args.lower_height,args.yaw_deg) != (1.3,.5,90.0)):
+            raise RuntimeError("Airborne flight test requires body_5 -> body_4, (2, 0), heights 1.3 / .5 m, yaw 90 deg")
+        if args.console != "tui":
+            raise RuntimeError("Airborne flight test requires the TUI console")
+        if (args.tolerance is None or len(args.tolerance)!=3
+                or not all(math.isfinite(v) and 0 < v <= cap
+                           for v,cap in zip(args.tolerance,(.05,.03,5)))):
+            raise ValueError("Airborne flight test requires explicit tolerances <= .05 m, .03 m, 5 deg")
+    if args.flight_test or args.airborne_flight_test:
         if not args.heading_confirmed:
             raise RuntimeError("Manual heading confirmation required for flight test")
         if (args.feedback_age_ms is None or not math.isfinite(args.feedback_age_ms)
                 or not 0 < args.feedback_age_ms <= 200):
             raise ValueError("First flight test requires explicit feedback age in (0, 200] ms")
+        yaw_cap = 20 if args.airborne_flight_test else 30
         if (args.speed is None or not math.isfinite(args.speed)
                 or not 0 < args.speed <= .3
                 or args.yaw_rate is None or not math.isfinite(args.yaw_rate)
-                or not 0 < args.yaw_rate <= 30):
-            raise ValueError("First flight test requires explicit speed <= 0.3 m/s and yaw rate <= 30 deg/s")
-    if (args.execute or args.flight_test) and args.site_confirmed is not True:
+                or not 0 < args.yaw_rate <= yaw_cap):
+            raise ValueError(f"First flight test requires explicit speed <= 0.3 m/s and yaw rate <= {yaw_cap} deg/s")
+    if execution_requested(args) and args.site_confirmed is not True:
         raise RuntimeError("Manual physical site confirmation required for flight")
 
 
 def execute_session(fleet, world, plan, guard, args, limits):
     validate_execution_request(args)
-    if not (args.execute or args.flight_test):
+    if not execution_requested(args):
         raise RuntimeError("Explicit execution request required")
+    if args.airborne_flight_test:
+        if plan != make_plan(args) or limits != make_reference_limits(args):
+            raise RuntimeError("Airborne flight test plan or limits differ from reviewed request")
     if not (args.heading_confirmed and args.site_confirmed is True and sys.stdin.isatty()
             and all(HANDOVER_VERIFIED.get(n) is True for n in fleet.vehicle_names)):
         raise RuntimeError("Original flight authorization requirements not met")
@@ -205,11 +240,15 @@ def execute_session(fleet, world, plan, guard, args, limits):
     fleet.open()
     try:
         prepared = prepare_pair(world,fleet,plan,monitor,args.feedback_age_ms)
-        if args.flight_test:
-            # Recheck the exact current leader geometry before asking for takeoff.
+        if args.flight_test or args.airborne_flight_test:
+            # Recheck coordinates before asking for manual takeoff; actual
+            # hover endpoints are checked again before follower authorization.
             leader_ground, follower_ground = prepared[0][0], prepared[1][0]
             check_trial_endpoints(plan,leader_ground,follower_ground,guard)
             print("[TEST] Unvalidated relative flight candidate; pilot retains RC control")
+        if args.airborne_flight_test:
+            print("[TEST] Airborne leader remains under manual Position control; follower only receives setpoints")
+            print("[TEST] Keep the leader in a stable hover for this initial trial; no verified path clearance")
         if args.leader_on_ground:
             print("[ACTION] Keep leader powered and disarmed; establish follower Position hover")
         else:
@@ -240,7 +279,7 @@ def execute_session(fleet, world, plan, guard, args, limits):
                     check_hover_endpoints(plan,leader,follower,guard)
                 auth = evaluate_relative_flight_authorization(fs,ff,fc,guard.check_target(fs.world.position),
                     site_confirmed=args.site_confirmed,heading_confirmed=args.heading_confirmed,
-                    manual_authorized=args.execute or args.flight_test,
+                    manual_authorized=execution_requested(args),
                     reset_monitor_verified=RESET_INTERLOCK_TESTED,
                     handover_verified=HANDOVER_VERIFIED[plan.follower_vehicle_id],stable_hover=True)
                 nav.start(leader,follower,ff,auth,now_ns=now,
@@ -460,18 +499,15 @@ def main(argv=None):
         if args.check_airborne:
             check_airborne(fleet,world,plan,guard,args.feedback_age_ms)
             return
-        if not (args.execute or args.flight_test):
+        if not execution_requested(args):
             print("[PASS] Relative mission configuration loaded; no UDP opened")
             print("[LOCKED] Real relative execution pending integration review")
             return
-        if (args.speed is None or args.yaw_rate is None or args.tolerance is None
-                or args.feedback_age_ms is None or not math.isfinite(args.feedback_age_ms)
-                or args.feedback_age_ms<=0):
-            raise ValueError("Explicit reference limits and feedback age required")
-        xy,z,yaw=args.tolerance
-        limits=RelativeLimits(args.speed,math.radians(args.yaw_rate),xy,z,math.radians(yaw))
+        limits=make_reference_limits(args)
         if args.flight_test:
             print("[TEST] Ground leader only; relative flight not verified")
+        if args.airborne_flight_test:
+            print("[TEST] Airborne leader first trial; not flight-verified; general execution locked")
         execute_session(fleet,world,plan,guard,args,limits)
 
 
