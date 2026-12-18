@@ -18,8 +18,7 @@ def fake_navigator():
         sequence=SimpleNamespace(active_stage=None, next_stage="ALIGN_YAW"),
         within=False,
         target=vector(1, 2, 3),
-        navigation_point=vector(1, 2, 3),
-        point_generation=0,
+        reference=vector(1, 2, 2.9),
         streamer=SimpleNamespace(
             sent_count=20, get_statistics=Mock(return_value={"max_gap_ms": 51.1234})),
         entry=None,
@@ -64,7 +63,9 @@ class RelativeConsoleTests(unittest.TestCase):
         follower = SimpleNamespace(position_m=vector(1, 2, 3.02))
         status = RelativeStatus.capture(nav, follower)
         self.assertEqual(status.next_stage, "ALIGN_YAW")
-        self.assertAlmostEqual(status.point_error_m, .02)
+        self.assertAlmostEqual(status.target_error_m, .02)
+        self.assertAlmostEqual(status.tracking_error_m, .12)
+        self.assertEqual(status.reference, (1, 2, 2.9))
         self.assertEqual(status.sent, 20)
         nav.sequence.next_stage = "ASCEND"
         nav.target = vector(4, 5, 6)

@@ -79,8 +79,10 @@ def panel_lines(status, *, leader_id, follower_id, follower_xyz,
         action = "Final target reached: hold; RC takeover when ready"
     else:
         action = "Waiting for measured arrival"
-    error = ("--" if status.point_error_m is None
-             else f"{status.point_error_m:.3f} m")
+    target_error = ("--" if status.target_error_m is None
+                    else f"{status.target_error_m:.3f} m")
+    tracking_error = ("--" if status.tracking_error_m is None
+                      else f"{status.tracking_error_m:.3f} m")
     return [
         "RELATIVE NAV | N + Enter: NEXT | Q: STOP TX",
         f"Leader: {leader_id}  Follower: {follower_id}",
@@ -88,11 +90,11 @@ def panel_lines(status, *, leader_id, follower_id, follower_xyz,
         f"  Next: {status.next_stage or '--'}",
         action,
         "",
-        f"Within tolerance: {'YES' if status.within else 'NO'}  Short points: {status.point_count}",
+        f"Within tolerance: {'YES' if status.within else 'NO'}",
         f"Follower XYZ (m): {_xyz(follower_xyz)}",
-        f"Destination A (m): {_xyz(status.destination)}",
-        f"Short point B (m): {_xyz(status.point)}",
-        f"Point error: {error}",
+        f"Destination (m): {_xyz(status.destination)}",
+        f"Reference (m): {_xyz(status.reference)}",
+        f"Target error: {target_error} | Tracking: {tracking_error}",
         f"TX count: {status.sent}  Max TX gap: {status.max_send_gap_ms:.1f} ms",
         "",
         "Q stops setpoints only. RC remains in pilot control.",

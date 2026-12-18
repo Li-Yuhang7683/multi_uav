@@ -17,7 +17,7 @@ from communication.fleet_manager import FleetManager
 from controller.airborne_entry_readiness import AirborneEntryReadiness
 from controller.flight_feedback import read_flight_feedback
 from controller.hover_readiness import HoverReadiness
-from controller.relative_navigator import RelativeNavigator, RelativeLimits, TARGET_UPDATE_HZ, POINT_STEP_M
+from controller.relative_navigator import RelativeNavigator, RelativeLimits, TARGET_UPDATE_HZ
 from formation.relative_preview import IllustrativePose, illustrate_reference
 from formation.relative_task import MixedReviewPlan, HorizontalOffset, RelativeWaypoint
 from safety.safety_monitor import SafetyMonitor
@@ -287,13 +287,12 @@ def execute_session(fleet, world, plan, guard, args, limits):
 def preview_ground_endpoints(plan, leader, follower):
     """Illustrative endpoints from supplied poses, not later Offboard capture."""
     common = dict(relative_yaw_deg=plan.relative_yaw_deg)
-    upper_z = leader.position_m.z + plan.upper_height_m
     result = [
         ("ASCEND", illustrate_reference(leader,follower,mode="ASCEND",
                                         relative_height_m=plan.upper_height_m,**common)),
-        ("TRANSIT", illustrate_reference(leader,follower,mode="TRANSIT",
+        ("TRANSIT", illustrate_reference(leader,follower,mode="RELATIVE_XYZ",
                                          horizontal=plan.first_horizontal,
-                                         held_world_height_m=upper_z,**common)),
+                                         relative_height_m=plan.upper_height_m,**common)),
         ("DESCEND", illustrate_reference(leader,follower,mode="RELATIVE_XYZ",
                                           horizontal=plan.first_horizontal,
                                           relative_height_m=plan.lower_height_m,**common)),
@@ -336,7 +335,7 @@ def check_ground(fleet, world, plan, guard, age_ms):
               "YawDeg:",math.degrees(leader.yaw_rad))
         print("Follower WORLD:",follower.position_m.as_tuple(),
               "YawDeg:",math.degrees(follower.yaw_rad))
-        print("Preview only: actual airborne entry XY and transit Z will be captured later")
+        print("Preview only: actual Offboard entry XY and live leader height will vary")
         accepted = True
         for stage, target in preview_ground_endpoints(plan,leader,follower):
             check = guard.check_target(target.world_position_m)
@@ -400,7 +399,7 @@ def check_airborne(fleet, world, plan, guard, age_ms):
               "YawDeg:",math.degrees(leader.yaw_rad))
         print("Follower WORLD:",follower.position_m.as_tuple(),
               "YawDeg:",math.degrees(follower.yaw_rad))
-        print("Preview only: actual Offboard entry XY and transit Z may differ; no clearance assurance")
+        print("Preview only: actual Offboard entry XY and live leader height may differ; no clearance assurance")
         alignment = illustrate_reference(leader,follower,mode="ALIGN_YAW",
                                          relative_yaw_deg=plan.relative_yaw_deg)
         for stage,target in (("ALIGN_YAW",alignment),*preview_ground_endpoints(plan,leader,follower)):
@@ -438,7 +437,7 @@ def main(argv=None):
         print("Mission: RELATIVE_MULTI_TARGET")
         print("Physical flight area: OPERATOR MANAGED; software XYZ geofence disabled")
         print(f"Pose sampling / setpoint stream: {TARGET_UPDATE_HZ:g} Hz nominal (50 ms)")
-        print(f"Short waypoint: {POINT_STEP_M*100:g} cm; replan only on measured arrival")
+        print("Navigation: continuous straight-line reference; no intermediate arrival gates")
         print("Leader:",plan.leader_vehicle_id,"Follower:",plan.follower_vehicle_id)
         print("Leader reference mode:", "DISARMED_GROUND" if args.leader_on_ground else "AIRBORNE_POSITION")
         for name in fleet.vehicle_names:

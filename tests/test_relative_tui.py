@@ -22,8 +22,8 @@ def fake_nav():
         fsm=SimpleNamespace(phase=SimpleNamespace(value="HOLD")),
         sequence=SimpleNamespace(active_stage="ALIGN_YAW", next_stage="ASCEND"),
         within=True, entry=object(), terminated=False,
-        target=vector(1, 2, 3), navigation_point=vector(1, 2, 3),
-        point_generation=3, streamer=SimpleNamespace(
+        target=vector(1, 2, 3), reference=vector(1, 2, 3),
+        streamer=SimpleNamespace(
             sent_count=40, get_statistics=lambda: {"max_gap_ms": 51.1}))
 
 
@@ -66,6 +66,9 @@ class KeyTests(unittest.TestCase):
         lines = panel_lines(status, leader_id="body_5", follower_id="body_4",
                             follower_xyz=(1, 2, 3), ready="ASCEND", armed=None)
         self.assertIn("READY FOR ASCEND", lines[3])
+        self.assertTrue(any("Reference (m)" in line for line in lines))
+        self.assertTrue(any("Target error: 0.000 m | Tracking: 0.000 m" in line for line in lines))
+        self.assertFalse(any("Short point" in line for line in lines))
         self.assertTrue(any("Max TX gap: 51.1 ms" in line for line in lines))
         small = encode_panel(lines, 30, 4).decode()
         self.assertTrue(small.startswith("\x1b[H\x1b[J"))

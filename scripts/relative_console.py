@@ -29,9 +29,9 @@ class RelativeStatus:
     next_stage: str | None
     within: bool
     destination: tuple | None
-    point: tuple | None
-    point_count: int
-    point_error_m: float | None
+    reference: tuple | None
+    target_error_m: float | None
+    tracking_error_m: float | None
     sent: int
     max_send_gap_ms: float
 
@@ -39,18 +39,18 @@ class RelativeStatus:
     def capture(cls, navigator, follower):
         destination = (navigator.target.as_tuple()
                        if navigator.target is not None else None)
-        point = (navigator.navigation_point.as_tuple()
-                 if navigator.navigation_point is not None else None)
+        reference = (navigator.reference.as_tuple()
+                     if navigator.reference is not None else None)
+        actual = follower.position_m.as_tuple()
         return cls(
             phase=navigator.fsm.phase.value,
             active_stage=navigator.sequence.active_stage,
             next_stage=navigator.sequence.next_stage,
             within=navigator.within,
             destination=destination,
-            point=point,
-            point_count=navigator.point_generation,
-            point_error_m=(math.dist(follower.position_m.as_tuple(), point)
-                           if point is not None else None),
+            reference=reference,
+            target_error_m=math.dist(actual, destination) if destination is not None else None,
+            tracking_error_m=math.dist(actual, reference) if reference is not None else None,
             sent=navigator.streamer.sent_count,
             max_send_gap_ms=navigator.streamer.get_statistics()["max_gap_ms"],
         )
@@ -101,9 +101,11 @@ class LineConsole:
         status = RelativeStatus.capture(navigator, follower)
         print("Stage:", status.active_stage, "Next:", status.next_stage,
               "Within:", status.within, "Destination:", _point_text(status.destination),
-              "Point:", _point_text(status.point), "PointCount:", status.point_count,
-              "PointErrorM:", (round(status.point_error_m, 3)
-                              if status.point_error_m is not None else None),
+              "Reference:", _point_text(status.reference),
+              "TargetErrorM:", (round(status.target_error_m, 3)
+                               if status.target_error_m is not None else None),
+              "TrackingErrorM:", (round(status.tracking_error_m, 3)
+                                 if status.tracking_error_m is not None else None),
               "Sent:", status.sent,
               "MaxSendGapMs:", round(status.max_send_gap_ms, 3),
               file=self.output, flush=True)

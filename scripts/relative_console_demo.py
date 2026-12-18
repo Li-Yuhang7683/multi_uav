@@ -17,7 +17,7 @@ def main():
     nav = SimpleNamespace(
         fsm=SimpleNamespace(phase=phase), sequence=sequence, entry=object(),
         within=True, terminated=False, target=vector(.5, 0, 1.3),
-        navigation_point=vector(.5, 0, 1.3), point_generation=0,
+        reference=vector(.5, 0, 1.3),
         streamer=SimpleNamespace(sent_count=0,
                                  get_statistics=lambda: {"max_gap_ms": 0.0}),
     )
@@ -40,7 +40,6 @@ def main():
                 sequence.active_stage = sequence.next_stage
                 sequence.next_stage = None
                 nav.within = False
-                nav.point_generation += 1
                 index += 1
                 arrival_ns = now + 1_000_000_000
             console.report(nav, follower, now_ns=now)

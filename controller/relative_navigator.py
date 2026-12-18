@@ -18,7 +18,6 @@ from state.yaw_state import wrap_angle, yaw_error, world_to_local_yaw
 
 
 TARGET_UPDATE_HZ = 20.0
-POINT_STEP_M = 0.05
 
 
 @dataclass(frozen=True)
@@ -56,21 +55,13 @@ class RelativeNavigator:
         self.streamer = SetpointStreamer(sender, frequency_hz=TARGET_UPDATE_HZ)
         self.sequence = MixedSequenceReview(len(plan.waypoints))
         self.entry = None
-        self.transit_z = None
         self.reference = None
         self.reference_yaw = None
-        # target: latest relative mission destination A.
-        # navigation_point: latched short waypoint B, in WORLD_FLU.
+        # Destination is live; reference is the last transmitted WORLD_FLU setpoint.
         self.target = None
         self.target_yaw = None
-        self.navigation_point = None
-        self.point_generation = 0
-        self.point_sample_ns = None
+        self.arrival_sample_ns = None
         self.last_follower_sample_ns = None
-        # Reuse explicit arrival tolerances, but prevent a full 5 cm step
-        # from being declared reached at its starting position.
-        self.point_tolerance_m = min(limits.horizontal_tolerance_m,
-                                     limits.vertical_tolerance_m, POINT_STEP_M/2)
         self.last_ns = None
         self.last_reference_ns = None
         self.terminated = False
@@ -109,12 +100,11 @@ class RelativeNavigator:
         if type(follower_sample_ns) is not int or not 0 <= follower_sample_ns <= now_ns:
             raise ValueError("Invalid follower position receive timestamp")
         self.last_follower_sample_ns = follower_sample_ns
-        self.point_sample_ns = follower_sample_ns
+        self.arrival_sample_ns = follower_sample_ns
         self._check_target(follower.position_m)
         self.fsm.start(OffboardInputs(data_ready=True, flight_authorized=True,
             armed=True, airborne=True), now_s=now_ns/1e9)
         self.reference = follower.position_m
-        self.navigation_point = follower.position_m
         self.reference_yaw = follower.yaw_rad
         self.last_ns = now_ns
         self.last_reference_ns = now_ns
@@ -140,7 +130,9 @@ class RelativeNavigator:
         if mode == "ASCEND":
             kwargs["relative_height_m"] = p.upper_height_m
         elif mode == "TRANSIT":
-            kwargs.update(horizontal=p.first_horizontal, held_world_height_m=self.transit_z)
+            # Same live relative altitude as ASCEND, with the new horizontal offset.
+            kwargs.update(mode="RELATIVE_XYZ", horizontal=p.first_horizontal,
+                          relative_height_m=p.upper_height_m)
         elif mode == "RELATIVE_XYZ":
             if self.sequence.active_stage == "DESCEND":
                 kwargs.update(horizontal=p.first_horizontal, relative_height_m=p.lower_height_m)
@@ -151,33 +143,22 @@ class RelativeNavigator:
         target = illustrate_reference(leader, self.entry, **kwargs)
         return target.world_position_m, target.world_yaw_rad
 
-    def _point_reached(self, follower, sample_ns):
-        return (self.navigation_point is not None
-                and self.point_sample_ns is not None
-                and sample_ns > self.point_sample_ns
-                and math.dist(follower.position_m.as_tuple(),
-                              self.navigation_point.as_tuple()) <= self.point_tolerance_m)
-
-    @staticmethod
-    def _next_point(actual, destination):
-        """Straight 3-D lookahead from the measured follower, never from TX reference."""
-        delta = tuple(b-a for a,b in zip(actual.as_tuple(),destination.as_tuple()))
-        distance = math.hypot(*delta)
-        if distance <= POINT_STEP_M:
-            return destination
-        return Vector3(*(a+d*POINT_STEP_M/distance for a,d in zip(actual.as_tuple(),delta)))
-
     def _at_target(self, follower, position, yaw, sample_ns):
         l = self.limits
         actual = follower.position_m
-        return (self._point_reached(follower,sample_ns)
+        reference_ready = (
+            math.hypot(self.reference.x-position.x,self.reference.y-position.y)
+            <= l.horizontal_tolerance_m
+            and abs(self.reference.z-position.z) <= l.vertical_tolerance_m
+            and abs(yaw_error(yaw,self.reference_yaw)) <= l.yaw_tolerance_rad)
+        if not reference_ready:
+            # A position sample from before reference arrival cannot finish a stage.
+            self.arrival_sample_ns = sample_ns
+            return False
+        return (sample_ns > self.arrival_sample_ns
                 and math.hypot(actual.x-position.x, actual.y-position.y) <= l.horizontal_tolerance_m
                 and abs(actual.z-position.z) <= l.vertical_tolerance_m
-                and abs(yaw_error(yaw, follower.yaw_rad)) <= l.yaw_tolerance_rad
-                and math.hypot(self.reference.x-position.x,self.reference.y-position.y)
-                    <= l.horizontal_tolerance_m
-                and abs(self.reference.z-position.z) <= l.vertical_tolerance_m
-                and abs(yaw_error(yaw,self.reference_yaw)) <= l.yaw_tolerance_rad)
+                and abs(yaw_error(yaw, follower.yaw_rad)) <= l.yaw_tolerance_rad)
 
     def _slew(self, position, yaw, now_ns):
         dt = (now_ns-self.last_reference_ns)/1e9
@@ -196,11 +177,10 @@ class RelativeNavigator:
 
     def update(self, leader, follower, feedback, *, now_ns,
                follower_sample_ns, next_requested=False):
-        """Read current poses at the 20 Hz send tick and refresh destination A.
+        """Refresh the live destination at the 20 Hz send tick.
 
-        Keep one short position target B until measured follower arrival.
-        Replan from measured XYZ toward the latest A only after reaching B.
-        Manual stage confirmation is separate from automatic short-point arrival.
+        Slew the last transmitted reference directly toward the current destination.
+        No intermediate arrival gates; only measured stage arrival permits NEXT.
         Mode exit is checked on every poll; yaw follows the live stage heading.
         """
         if self.terminated:
@@ -233,8 +213,7 @@ class RelativeNavigator:
             just_entered = phase is OffboardPhase.HOLD and self.entry is None
             if just_entered:
                 self.entry = follower
-                self.navigation_point = follower.position_m
-                self.point_sample_ns = follower_sample_ns
+                self.arrival_sample_ns = follower_sample_ns
             # One clock for the target generator and existing sender. Keep
             # the fast telemetry loop independent, including immediate mode exit.
             due = now_ns >= self.streamer.next_send_ns
@@ -249,9 +228,8 @@ class RelativeNavigator:
             if (next_requested and not just_entered and self.within
                     and self.sequence.next_stage is not None):
                 stage = self.sequence.next_stage
-                if stage == "TRANSIT":
-                    self.transit_z = follower.position_m.z
                 self.sequence = self.sequence.confirm(stage)
+                self.arrival_sample_ns = follower_sample_ns
                 position,yaw = self._desired(leader)
                 self._check_target(position)
                 self.within = False
@@ -259,20 +237,8 @@ class RelativeNavigator:
                 # Operator action is consumed once, not delayed or repeated.
                 # The next scheduled tick uses the latest leader observation.
                 return False
-            # Before a task, preserve the existing fixed-position hold.
-            # During a task, use measured arrival at the one active point,
-            # not the transmitted setpoint or the moving destination.
-            point = self.navigation_point
-            generated = False
-            if self.sequence.reference_mode is None:
-                point = position
-            elif self._point_reached(follower,follower_sample_ns):
-                point = self._next_point(follower.position_m,position)
-                generated = point != self.navigation_point
-            self._check_target(point)
-            # Existing reference slew now approaches B, not distant A.
-            # Keep the live heading independent of short position-point arrival.
-            ref,ref_yaw = self._slew(point,yaw,now_ns)
+            # One continuous speed-limited line toward the live destination.
+            ref,ref_yaw = self._slew(position,yaw,now_ns)
             self._check_target(ref)
             local = self.transform.world_to_local_position(ref)
             local_yaw = world_to_local_yaw(self.transform,ref_yaw)
@@ -281,10 +247,6 @@ class RelativeNavigator:
                 return self.stop(self.streamer.reason,now_ns=now_ns,fault=True)
             if sent:
                 self.target,self.target_yaw = position,yaw
-                self.navigation_point = point
-                if generated:
-                    self.point_generation += 1
-                    self.point_sample_ns = follower_sample_ns
                 self.reference,self.reference_yaw = ref,ref_yaw
                 self.last_reference_ns = now_ns
             return sent
