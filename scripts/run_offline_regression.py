@@ -46,6 +46,7 @@ CASES = (
     "tests/test_yaw_shadow.py",
     "tests/test_visual_yaw_hover.py",
     "tests/test_visual_yaw_entry.py",
+    "tests/test_visual_yaw_at_target.py",
 )
 
 

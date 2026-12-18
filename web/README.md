@@ -84,3 +84,26 @@ PYTHONPATH=. python -u scripts/run_uav_visual_yaw.py --check-ground
 先有有效 Tag、遮挡使板卡返回 INVALID_TARGET、重新出现，核验冻结及首帧不补算；此入口不发送位置目标。首次飞行候选另要求交互终端、明确的手动方向/场地/恢复确认、显式参数及新建日志路径，未经地面恢复验证不进入。旧的单机接管稳定悬停条件及原有已验证单机范围保持不变。候选参数范围不超过此前影子计算验证包络，但尚非真实飞行增益标定。
 
 程序在人工 Position 悬停后预发送测得的参考，收到 Offboard 模式反馈时，在连续性误差限制内锁定最新测得 XYZ 和名义绝对 WORLD_FLU yaw（不是与不飞行母机的相对航向）。之后 XYZ 不再变化，复用原有 20 Hz scheduler 与 world_to_local_yaw。模式退出、估计器 reset、状态失效、发送失败结束发送；Tag 失效/中断、位置跟踪偏差过大或试验到时，第一版冻结最后发送的航向并立即提示人工 Position 接管，视觉恢复不自动重新启用。保留限定的人工接管等待时间，既有 PX4 native Offboard-loss 配置不变。所用阈值是新增候选试验限制，非实飞认证。自动化测试只使用合成样本与假 sender。
+
+### Absolute body_4 target followed by visual yaw
+
+`scripts/run_uav_target_visual_yaw.py` is a separate opt-in candidate.
+Its required arguments are `--vehicle body_4 --x ... --y ... --z ... --yaw-deg ...`
+(WORLD_FLU). With no mode flag it runs the original offline target preview;
+`--check-ground` runs the original disarmed absolute-target check, with no SSE
+connection or position command. Real visual validity/loss/recovery is checked
+separately using `scripts/run_uav_visual_yaw.py --check-ground`.
+
+The real-flight gate is the same explicit `--flight-test` confirmation and
+bounded visual parameter/log contract as the independent visual-hover candidate.
+Keep the mother aircraft stationary; only body_4 MAVLink is connected.
+The original manual Position hover / Offboard handover, yaw alignment,
+smooth XYZ trajectory and measured dwell/arrival checks are unchanged.
+After measured arrival the **same** 20 Hz streamer holds the exact specified
+XYZ; the nominal yaw is the specified WORLD_FLU yaw. Only fresh matching
+post-arrival visual observations may change yaw. The first observation primes
+the filter, not the correction. Loss of vision after activation, 10 s waiting
+without a valid Tag, excessive hold deviation, or trial duration completion
+latches the last command and prompts RC takeover. It cannot auto-resume.
+Use the CSV to compare measured WORLD/PX4 yaw, commanded WORLD yaw and visual
+error. This candidate is not yet flight-validated.

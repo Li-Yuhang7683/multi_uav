@@ -215,7 +215,7 @@ def wait_ready(name,
     )
 
 
-def parse_args():
+def parse_args(argv=None):
 
     parser = argparse.ArgumentParser()
 
@@ -244,7 +244,7 @@ def parse_args():
         action="store_true",
     )
 
-    return parser.parse_args()
+    return parser.parse_args(argv)
 
 
 def load_transform(name):
@@ -271,9 +271,9 @@ def load_transform(name):
     )
 
 
-def main():
+def main(argv=None, *, arrival_extension=None):
 
-    args = parse_args()
+    args = parse_args(argv)
 
     name = args.vehicle
 
@@ -601,6 +601,12 @@ def main():
                 poll_state=poll_state,
                 mission_timeout_s=120.0,
                 handover_timeout_s=30.0,
+                post_arrival=(
+                    None if arrival_extension is None else
+                    lambda nav, state, feedback, now_ns: arrival_extension(
+                        nav, state, feedback, now_ns, poll_once
+                    )
+                ),
             )
 
             print("Session result:", result)

@@ -35,8 +35,15 @@ CANDIDATE_PARAMS=dict(sign=-1,gain_per_s=1.0,filter_tau_s=.25,deadband_deg=.5,
                       max_rate_deg_s=5.0,max_offset_deg=15.0)
 
 
-def parse_args(argv=None):
-    p=argparse.ArgumentParser(description=__doc__)
+def parse_args(argv=None, *, absolute_target=False):
+    p=argparse.ArgumentParser(description=(
+        "Absolute body_4 target then visual yaw" if absolute_target else __doc__))
+    if absolute_target:
+        p.add_argument("--vehicle",choices=(NAME,),required=True)
+        p.add_argument("--x",type=float,required=True)
+        p.add_argument("--y",type=float,required=True)
+        p.add_argument("--z",type=float,required=True)
+        p.add_argument("--yaw-deg",type=float,required=True)
     mode=p.add_mutually_exclusive_group()
     mode.add_argument("--check-ground",action="store_true")
     mode.add_argument("--flight-test",action="store_true")

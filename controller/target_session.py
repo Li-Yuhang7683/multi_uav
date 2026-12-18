@@ -17,6 +17,7 @@ def run_navigation_session(
     *,
     mission_timeout_s=120.0,
     handover_timeout_s=30.0,
+    post_arrival=None,
 ):
     """
     Run one authorized navigation session.
@@ -271,6 +272,12 @@ def run_navigation_session(
             completed_at = now
 
             print("[PASS] Target reached")
+            # Explicit extension takes ownership only after measured arrival.
+            # The caller still owns the connection and the original streamer.
+            if post_arrival is not None:
+                if not entered_offboard or result.phase != OffboardPhase.HOLD:
+                    raise RuntimeError("Invalid post-arrival transition")
+                return post_arrival(navigator, state, feedback, now_ns)
             print("[ACTION] Switch RC to Position")
 
         if (
