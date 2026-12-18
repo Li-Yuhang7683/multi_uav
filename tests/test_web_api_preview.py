@@ -61,6 +61,31 @@ class PreviewApiTests(unittest.TestCase):
             m=post("/api/visual-yaw/stop")
             self.assertIsNone(m["visual_yaw"])
 
+    def test_shadow_api_no_transport(self):
+        class FakeReceiver:
+            def __init__(self,monitor):
+                self.monitor=monitor
+            def start(self):
+                self.monitor.begin_connection()
+            def stop(self):
+                self.monitor.end_connection()
+        params=dict(sign=-1,gain_per_s=1,filter_tau_s=0,deadband_deg=0,max_rate_deg_s=5,max_offset_deg=15)
+        payload=dict(revision=0,parameters=params,nominal_yaw_deg=90,tag_id=0)
+        with TestClient(create_app()) as client:
+            self.assertEqual(client.post("/api/yaw-shadow/start",json=payload).status_code,409)
+        with TestClient(create_app(enable_vision=True,receiver_factory=FakeReceiver)) as client:
+            state=client.get("/api/state").json()
+            mission=state["mission"]
+            r=client.post("/api/yaw-shadow/start",json=payload)
+            self.assertEqual(r.status_code,200,r.text)
+            self.assertFalse(r.json()["flight_commands_enabled"])
+            self.assertTrue(r.json()["active"])
+            self.assertEqual(client.post("/api/yaw-shadow/start",json=payload).status_code,409)
+            r=client.post("/api/yaw-shadow/stop",json=dict(revision=r.json()["revision"]))
+            self.assertEqual(r.status_code,200,r.text)
+            self.assertFalse(r.json()["active"])
+            self.assertEqual(client.get("/api/state").json()["mission"],mission)
+
 
 if __name__=="__main__":
     unittest.main()

@@ -72,7 +72,8 @@ class VisualYawPreview:
                     reason=self.reason, parameters=asdict(self.params),
                     flight_commands_enabled=False)
 
-    def _pause(self, reason):
+    def pause(self, reason):
+        """Freeze the accumulated correction and discard timing/filter state."""
         self.raw_error_deg = self.filtered_error_deg = self._last_update_ns = None
         self.reason = reason
         return self.snapshot()
@@ -82,24 +83,24 @@ class VisualYawPreview:
                 or receipt_ns < 0 or now_ns < 0):
             raise ValueError("Invalid sample metadata")
         if self._last_tick_ns is not None and now_ns < self._last_tick_ns:
-            return self._pause("NON_MONOTONIC_TICK")
+            return self.pause("NON_MONOTONIC_TICK")
         self._last_tick_ns = now_ns
         max_age_ns = self.params.max_age_ms * 1e6
         if not 0 <= now_ns - receipt_ns <= max_age_ns:
-            return self._pause("STALE_OR_FUTURE_SAMPLE")
+            return self.pause("STALE_OR_FUTURE_SAMPLE")
         if self.last_sample_ns is not None and receipt_ns < self.last_sample_ns:
-            return self._pause("OUT_OF_ORDER_SAMPLE")
+            return self.pause("OUT_OF_ORDER_SAMPLE")
         duplicate = receipt_ns == self.last_sample_ns
         if not duplicate:
             self.last_sample_ns = receipt_ns
         if not valid:
-            return self._pause("INVALID_SAMPLE")
+            return self.pause("INVALID_SAMPLE")
         try:
             error = number(error_deg)
         except (ValueError, TypeError, OverflowError):
-            return self._pause("INVALID_ERROR")
+            return self.pause("INVALID_ERROR")
         if not -180 < error < 180:  # exact 180 has no unique signed shortest arc
-            return self._pause("ERROR_OUT_OF_RANGE_OR_AMBIGUOUS")
+            return self.pause("ERROR_OUT_OF_RANGE_OR_AMBIGUOUS")
         if duplicate:
             self.reason = "DUPLICATE_SAMPLE"
             return self.snapshot()
@@ -136,8 +137,16 @@ def direction_hint(before, after):
     w, p, v = (delta[k] for k in keys)
     # Reject small/ambiguous motions and large magnitude discrepancies.
     tolerance = max(2.0, 0.25 * abs(w))
-    ok = (2.0 <= abs(w) <= 45.0 and w*p < 0 and abs(v) >= 2.0
-          and abs(abs(p)-abs(w)) <= tolerance and abs(abs(v)-abs(w)) <= tolerance)
-    return dict(deltas_deg=delta, suggested_sign=(1 if w*v > 0 else -1) if ok else None,
-                reason="MANUAL_DIRECTION_HINT" if ok else "INCONCLUSIVE",
+    if not 2.0 <= abs(w) <= 170.0:
+        reason="WORLD_ROTATION_OUTSIDE_2_TO_170_DEG"
+    elif abs(p)>170 or abs(v)>170:
+        reason="AMBIGUOUS_NEAR_180_DEG"
+    elif w*p >= 0:
+        reason="WORLD_PX4_SIGN_MISMATCH"
+    elif abs(v)<2 or abs(abs(p)-abs(w))>tolerance or abs(abs(v)-abs(w))>tolerance:
+        reason="ANGLE_MAGNITUDES_MISMATCH"
+    else:
+        reason="MANUAL_DIRECTION_HINT"
+    return dict(deltas_deg=delta, suggested_sign=(1 if w*v > 0 else -1) if reason=="MANUAL_DIRECTION_HINT" else None,
+                reason=reason,
                 flight_commands_enabled=False)

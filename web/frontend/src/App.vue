@@ -6,19 +6,24 @@ type Limits={speed_mps:number,yaw_rate_deg_s:number,xy_tolerance_m:number,z_tole
 type YawParams={sign:number|'',gain_per_s:number,filter_tau_s:number,deadband_deg:number,max_rate_deg_s:number,max_offset_deg:number,max_age_ms:number}
 type YawPreview={nominal_relative_yaw_deg:number,relative_target_yaw_deg:number,offset_deg:number,raw_error_deg:number|null,filtered_error_deg:number|null,saturated:boolean,reason:string,parameters:YawParams}
 type Mission={revision:number,started:boolean,plan:Plan,limits:Limits,stage:string|null,next_stage:string|null,status:string,can_edit_next:boolean,can_confirm:boolean,can_simulate_arrival:boolean,can_start_visual_yaw:boolean,visual_yaw:YawPreview|null}
+type Shadow={enabled:boolean,active:boolean,revision:number,expected_tag_id:number|null,calculation:YawPreview|null,latest:null|{elapsed_s:number,connected:boolean,frame_id:number|null,tag_id:number|null,age_ms:number|null,raw_sse_yaw_error_deg:number|null,signed_error_deg:number|null,filtered_error_deg:number|null,reason:string},max_tick_gap_ms:number,stats:Record<string,number>,trace_rows:number,trace_limit:number}
 type Vision={connected:boolean,usable:boolean,age_ms:number|null,reason:string,target:null|{frame_id:number,tag_id:number,stamp_ns:number,tag_xyz_mm:number[],arm_yaw_deg:number,aircraft_yaw_deg:number,yaw_error_deg:number,yaw_ok:boolean}}
-const mission=ref<Mission|null>(null), vision=ref<Vision|null>(null)
+const mission=ref<Mission|null>(null), vision=ref<Vision|null>(null), shadow=ref<Shadow|null>(null)
 const draft=ref<Plan|null>(null), limits=ref<Limits|null>(null)
 const point=ref<Point>({forward_m:2,left_m:0,up_m:.5,relative_yaw_deg:90})
 const busy=ref(false), error=ref(''), connection=ref(false)
 const yawParams=ref<YawParams>({sign:'',gain_per_s:1,filter_tau_s:.25,deadband_deg:.5,max_rate_deg_s:5,max_offset_deg:15,max_age_ms:200})
 const yawFields=[['gain_per_s','积分增益 / s⁻¹'],['filter_tau_s','滤波时间常数 / s'],['deadband_deg','误差死区 / °'],['max_rate_deg_s','补偿速率上限 / °/s'],['max_offset_deg','累计补偿上限 / °']] as const
 const syntheticYaw=ref(1)
+const shadowParams=ref<YawParams>({sign:-1,gain_per_s:1,filter_tau_s:.25,deadband_deg:.5,max_rate_deg_s:5,max_offset_deg:15,max_age_ms:200})
+const shadowNominal=ref(90), shadowTag=ref(0)
+const shadowFields=[...yawFields,['max_age_ms','最大本地接收年龄 / ms'] as const]
 type DirectionSample={world_deg:number|'',px4_deg:number|'',visual_error_deg:number|''}
 const before=ref<DirectionSample>({world_deg:'',px4_deg:'',visual_error_deg:''})
 const after=ref<DirectionSample>({world_deg:'',px4_deg:'',visual_error_deg:''})
 const dirFields=[['world_deg','WORLD_FLU'],['px4_deg','PX4'],['visual_error_deg','视觉误差']] as const
 const review=ref<null|{deltas_deg:Record<string,number>,suggested_sign:number|null,reason:string}>(null)
+const directionReasons:Record<string,string>={WORLD_ROTATION_OUTSIDE_2_TO_170_DEG:'WORLD 旋转范围应为 2°～170°',AMBIGUOUS_NEAR_180_DEG:'角差接近 ±180°，方向有歧义',WORLD_PX4_SIGN_MISMATCH:'WORLD 与 PX4 变化方向不相反',ANGLE_MAGNITUDES_MISMATCH:'三组变化量幅度不符'}
 const canReview=computed(()=>[...Object.values(before.value),...Object.values(after.value)].every(v=>typeof v==='number'&&Number.isFinite(v)))
 const actions:Record<string,string>={ALIGN_YAW:'航向对齐',ASCEND:'上升',TRANSIT:'平移',DESCEND:'下降'}
 const fields=[['forward_m','X / m'],['left_m','Y / m'],['up_m','Z / m'],['relative_yaw_deg','Yaw / °']] as const
@@ -35,7 +40,7 @@ async function fetchJson(path:string,method='GET',data?:object){
 }
 async function refresh(){
   if(busy.value)return
-  try{const result=await fetchJson('/api/state');if(busy.value)return;vision.value=result.vision;adopt(result.mission);connection.value=true}
+  try{const result=await fetchJson('/api/state');if(busy.value)return;vision.value=result.vision;if(!shadow.value||result.yaw_shadow.revision>=shadow.value.revision)shadow.value=result.yaw_shadow;adopt(result.mission);connection.value=true}
   catch{connection.value=false}
 }
 let timer:ReturnType<typeof setInterval>
@@ -58,6 +63,12 @@ async function action(name:string){await submit(async()=>{if(mission.value)adopt
 async function edit(action:string){await submit(async()=>{if(mission.value)adopt(await fetchJson('/api/next-waypoint','POST',{revision:mission.value.revision,expected_stage:mission.value.stage,action,point:point.value}))})}
 async function yawAction(name:string,data:object={}){await submit(async()=>{if(mission.value)adopt(await fetchJson('/api/visual-yaw/'+name,'POST',{revision:mission.value.revision,...data}))})}
 async function reviewDirection(){await submit(async()=>{review.value=await fetchJson('/api/visual-direction-review','POST',{before:before.value,after:after.value})})}
+function loadNominal(){if(mission.value){const p=mission.value.plan;shadowNominal.value=p.waypoints.length?p.waypoints[p.waypoints.length-1].relative_yaw_deg:p.relative_yaw_deg}}
+async function shadowAction(name:string){await submit(async()=>{
+  if(!shadow.value)return
+  const data=name==='start'?{revision:shadow.value.revision,parameters:shadowParams.value,nominal_yaw_deg:shadowNominal.value,tag_id:shadowTag.value}:{revision:shadow.value.revision}
+  shadow.value=await fetchJson('/api/yaw-shadow/'+name,'POST',data)
+})}
 </script>
 
 <template>
@@ -106,7 +117,43 @@ async function reviewDirection(){await submit(async()=>{review.value=await fetch
           <div><small>Yaw Error / °</small><strong>{{vision?.target?.yaw_error_deg?.toFixed(2)??'—'}}</strong></div>
         </div>
         <div class="detail"><span>Tag ID: {{vision?.target?.tag_id??'—'}}</span><span>数据年龄: {{vision?.age_ms??'—'}} ms</span><span>Yaw OK: {{vision?.target?.yaw_ok??'—'}}</span></div>
-        <div class="notice">实际 SSE 仅用于观测，不参与下方合成数据演练。XYZ 期望位置与外参仍待标定。</div>
+        <div class="notice">真实 SSE 可用于下方影子计算，不参与合成演练或实际飞控。XYZ 期望位置与外参仍待标定。</div>
+      </section>
+      <section class="panel shadow-panel" v-if="shadow">
+        <div class="panel-head"><h2>真实视觉 Yaw 影子计算</h2><span :class="['pill',shadow.active?'green':'amber']">{{shadow.active?'20 Hz 计算中':'未启动'}} · 无飞控输出</span></div>
+        <p class="subtle">使用真实 SSE，独立于任务阶段；两机未解锁即可验证。默认方向 −1 为本设备候选值，所有增益与限制仍是演示参数。</p>
+        <fieldset :disabled="shadow.active||busy">
+          <div class="formgrid">
+            <label>名义相对 Yaw / °<input type="number" step="any" v-model.number="shadowNominal"></label>
+            <label>期望 Tag ID<input type="number" min="0" step="1" v-model.number="shadowTag"></label>
+            <label>视觉方向<select v-model.number="shadowParams.sign"><option :value="-1">−1（当前候选）</option><option :value="1">+1</option></select></label>
+            <label v-for="[key,label] in shadowFields" :key="key">{{label}}<input type="number" step="any" v-model.number="shadowParams[key]"></label>
+          </div>
+          <button class="secondary small" @click="loadNominal">读取任务最终名义 Yaw</button>
+        </fieldset>
+        <div class="actions">
+          <button :disabled="busy||!connection||!shadow.enabled||shadow.active" @click="shadowAction('start')">启动真实数据计算</button>
+          <button class="secondary" :disabled="busy||!connection||!shadow.active" @click="shadowAction('stop')">停止计算</button>
+          <a v-if="shadow.trace_rows" href="/api/yaw-shadow.csv" download="yaw-shadow.csv" class="download-link">导出计算 CSV</a>
+        </div>
+        <p v-if="!shadow.enabled" class="notice">请以 MULTI_UAV_VISION_READ_ONLY=1 启动服务，方可订阅真实数据。</p>
+        <template v-if="shadow.calculation">
+          <div class="metrics">
+            <div><small>SSE 原始误差 / °</small><strong>{{shadow.latest?.raw_sse_yaw_error_deg?.toFixed(2)??'—'}}</strong></div>
+            <div><small>转换后误差 / °</small><strong>{{shadow.latest?.signed_error_deg?.toFixed(2)??'—'}}</strong></div>
+            <div><small>滤波误差 / °</small><strong>{{shadow.calculation.filtered_error_deg?.toFixed(2)??'—'}}</strong></div>
+            <div><small>累计补偿 / °</small><strong>{{shadow.calculation.offset_deg.toFixed(2)}}</strong></div>
+          </div>
+          <div class="metrics">
+            <div><small>名义相对 Yaw / °</small><strong>{{shadow.calculation.nominal_relative_yaw_deg.toFixed(2)}}</strong></div>
+            <div><small>候选相对 Yaw / °</small><strong>{{shadow.calculation.relative_target_yaw_deg.toFixed(2)}}</strong></div>
+            <div><small>接收年龄 / ms</small><strong>{{shadow.latest?.age_ms??'—'}}</strong></div>
+            <div><small>补偿饱和</small><strong>{{shadow.calculation.saturated?'是':'否'}}</strong></div>
+          </div>
+          <div class="notice">状态：{{shadow.calculation.reason}} · Tag {{shadow.latest?.tag_id??'—'}} · 无飞控输出</div>
+          <div class="detail"><span>计算 ticks: {{shadow.stats.ticks}}</span><span>有效新样本: {{shadow.stats.fresh_samples}}</span><span>重复 ticks: {{shadow.stats.duplicate_ticks}}</span><span>不可用 ticks: {{shadow.stats.unusable_ticks}}</span><span>源中断: {{shadow.stats.discontinuities}}</span><span>最大计算间隔: {{shadow.max_tick_gap_ms}} ms</span><span>CSV: {{shadow.trace_rows}} / {{shadow.trace_limit}} 行</span></div>
+          <p class="subtle">候选值只用于观测；丢标时冻结补偿并重新预置。模拟真实闭环前需验证反馈时延和方向。停止保留最近记录，重启新会话清空上次记录。</p>
+        </template>
       </section>
       <section class="panel">
         <div class="panel-head"><h2>视觉 Yaw 外环演练</h2><span class="pill amber">合成数据 · 不控制飞机</span></div>
@@ -144,7 +191,7 @@ async function reviewDirection(){await submit(async()=>{review.value=await fetch
         </div>
         <div class="actions"><button class="secondary" :disabled="busy||!connection||!canReview" @click="reviewDirection">计算方向建议</button></div>
         <div v-if="review" class="notice">WORLD Δ {{review.deltas_deg.world_deg.toFixed(2)}}° · PX4 Δ {{review.deltas_deg.px4_deg.toFixed(2)}}° · 视觉 Δ {{review.deltas_deg.visual_error_deg.toFixed(2)}}°。
-          {{review.suggested_sign===null?'数据不充分或角度不一致，请复核。':'建议方向 '+(review.suggested_sign===1?'+1':'−1')+'；需人工复核真实量测。'}}
+          {{review.suggested_sign===null?('请复核：'+(directionReasons[review.reason]??review.reason)):'建议方向 '+(review.suggested_sign===1?'+1':'−1')+'；需人工复核真实量测。'}}
         </div>
       </section>
     </div>

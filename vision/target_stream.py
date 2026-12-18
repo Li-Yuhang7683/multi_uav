@@ -88,6 +88,20 @@ def iter_target_payloads(lines):
     # Do not emit an incomplete event when the connection closes.
 
 
+@dataclass(frozen=True)
+class VisionObservation:
+    now_ns: int
+    connected: bool
+    sample: VisionTarget | None
+    receipt_ns: int | None
+    continuity: int
+    reason: str
+
+    @property
+    def age_ms(self):
+        return None if self.receipt_ns is None else (self.now_ns-self.receipt_ns)/1e6
+
+
 class LatestVisionTarget:
     """Thread-safe latest-only snapshot; never compare remote and local clocks."""
     def __init__(self, *, max_age_ms=DEFAULT_MAX_AGE_MS):
@@ -100,16 +114,19 @@ class LatestVisionTarget:
         self._sample = None
         self._receipt_ns = None
         self._reason = "NOT_CONNECTED"
+        self._continuity = 0
 
     def begin_connection(self):
         with self._lock:
             self._connected = True
+            self._continuity += 1
             self._last_stamp = self._sample = self._receipt_ns = None
             self._reason = "WAITING_TARGET"
 
     def end_connection(self):
         with self._lock:
             self._connected = False
+            self._continuity += 1
             self._sample = self._receipt_ns = None
             self._reason = "DISCONNECTED"
 
@@ -136,17 +153,31 @@ class LatestVisionTarget:
                     target, reason = None, "NON_MONOTONIC_SOURCE_STAMP"
                 else:
                     self._last_stamp = stamp
+            # Preserve discontinuities even when invalid/reconnected/tag-change
+            # events arrive and recover entirely between two consumer ticks.
+            if (target is None
+                    or (self._receipt_ns is not None
+                        and not 0 <= now-self._receipt_ns <= self._max_age_ns)
+                    or (target is not None and self._sample is not None
+                        and target.tag_id != self._sample.tag_id)):
+                self._continuity += 1
             self._sample, self._receipt_ns, self._reason = target, now, reason
 
-    def snapshot(self, *, now_ns=None):
-        now = time.monotonic_ns() if now_ns is None else now_ns
+    def observation(self, *, now_ns=None):
+        """Atomic read with local timestamp and continuity marker."""
         with self._lock:
+            now = time.monotonic_ns() if now_ns is None else now_ns
             age = None if self._receipt_ns is None else now - self._receipt_ns
             sample = self._sample
             reason = self._reason
             if sample is not None and (age is None or not 0 <= age <= self._max_age_ns):
                 sample, reason = None, "STALE_TARGET"
-            return {"connected": self._connected, "usable": sample is not None,
-                    "age_ms": None if age is None else round(age/1e6, 3),
-                    "reason": reason, "target": None if sample is None else asdict(sample),
-                    "control_enabled": False}
+            return VisionObservation(now,self._connected,sample,self._receipt_ns,
+                                     self._continuity,reason)
+
+    def snapshot(self, *, now_ns=None):
+        obs=self.observation(now_ns=now_ns)
+        return {"connected": obs.connected, "usable": obs.sample is not None,
+                "age_ms": None if obs.age_ms is None else round(obs.age_ms,3),
+                "reason": obs.reason, "target": None if obs.sample is None else asdict(obs.sample),
+                "control_enabled": False}
