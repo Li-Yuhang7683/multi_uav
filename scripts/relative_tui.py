@@ -52,7 +52,8 @@ class KeyCommands:
 
 def ready_stage(navigator):
     if (navigator.fsm.phase.value == "HOLD" and navigator.entry is not None
-            and navigator.within and not navigator.terminated):
+            and navigator.within and not navigator.terminated
+            and not getattr(getattr(navigator,"visual",None),"takeover_required",False)):
         return navigator.sequence.next_stage
     return None
 
@@ -71,6 +72,12 @@ def panel_lines(status, *, leader_id, follower_id, follower_xyz,
         action = "RC: manually switch follower to Offboard"
     elif status.phase == "ABORTED":
         action = "Session ended; use RC / native failsafe"
+    elif status.vision_phase == "TAKEOVER_HOLD":
+        action = "RC: switch follower to Position now"
+    elif status.vision_phase == "WAIT_VISUAL_TARGET":
+        action = "Final arrival: waiting for fresh Tag"
+    elif status.vision_phase == "VISUAL_YAW":
+        action = "Visual Yaw active; relative XYZ tracking only"
     elif ready and armed:
         action = f"CONFIRM {ready}: press Enter (Esc cancels)"
     elif ready:
@@ -83,7 +90,7 @@ def panel_lines(status, *, leader_id, follower_id, follower_xyz,
                     else f"{status.target_error_m:.3f} m")
     tracking_error = ("--" if status.tracking_error_m is None
                       else f"{status.tracking_error_m:.3f} m")
-    return [
+    lines = [
         "RELATIVE NAV | N + Enter: NEXT | Q: STOP TX",
         f"Leader: {leader_id}  Follower: {follower_id}",
         f"Phase: {status.phase}  Stage: {status.active_stage or '--'}"
@@ -99,6 +106,12 @@ def panel_lines(status, *, leader_id, follower_id, follower_xyz,
         "",
         "Q stops setpoints only. RC remains in pilot control.",
     ]
+    if status.vision_phase is not None:
+        error = "--" if status.vision_error_deg is None else f"{status.vision_error_deg:+.2f}"
+        offset = "--" if status.vision_offset_deg is None else f"{status.vision_offset_deg:+.2f}"
+        lines[4:4] = [f"Vision: {status.vision_phase} {status.vision_reason}",
+                      f"Vision error: {error} deg | Relative yaw offset: {offset} deg"]
+    return lines
 
 
 def encode_panel(lines, columns, rows):

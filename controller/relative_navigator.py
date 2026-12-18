@@ -9,6 +9,7 @@ from dataclasses import dataclass
 
 from controller.offboard_state_machine import OffboardInputs, OffboardPhase, OffboardStateMachine
 from controller.setpoint_streamer import SetpointStreamer
+from controller.relative_visual_yaw import RelativeVisualYawTrial
 from formation.relative_preview import IllustrativePose, illustrate_reference
 from formation.relative_sequence import MixedSequenceReview, MixedReviewStatus
 from formation.relative_task import HorizontalOffset, MixedReviewPlan
@@ -45,9 +46,12 @@ class RelativeNavigator:
     speed or acceleration. It does not certify dynamic feasibility.
     """
 
-    def __init__(self, plan, transform, guard, sender, limits):
+    def __init__(self, plan, transform, guard, sender, limits, *, visual_trial=None):
         if not isinstance(plan, MixedReviewPlan) or not isinstance(limits, RelativeLimits):
             raise ValueError("Invalid relative navigation configuration")
+        if visual_trial is not None and not isinstance(visual_trial, RelativeVisualYawTrial):
+            raise ValueError("Invalid relative vision trial")
+        self.visual = visual_trial
         self.plan = plan
         self.transform = transform
         self.guard = guard
@@ -179,7 +183,7 @@ class RelativeNavigator:
         return result,new_yaw
 
     def update(self, leader, follower, feedback, *, now_ns,
-               follower_sample_ns, next_requested=False, waypoint_edit=None):
+               follower_sample_ns, next_requested=False, waypoint_edit=None, vision_observation=None):
         """Refresh the live destination at the 20 Hz send tick.
 
         Slew the last transmitted reference directly toward the current destination.
@@ -222,7 +226,9 @@ class RelativeNavigator:
             due = now_ns >= self.streamer.next_send_ns
             if not due and not next_requested and waypoint_edit is None:
                 return False
-            position,yaw = self._desired(leader)
+            position,nominal_yaw = self._desired(leader)
+            yaw = (self.visual.target_yaw(nominal_yaw)
+                   if self.visual is not None else nominal_yaw)
             self._check_target(position)
             self.within = self.entry is not None and self._at_target(follower,position,yaw,follower_sample_ns)
             if self.within and self.sequence.status is MixedReviewStatus.REVIEWING:
@@ -232,6 +238,8 @@ class RelativeNavigator:
             # a simultaneous NEXT is consumed and requires a later confirmation.
             if waypoint_edit is not None:
                 try:
+                    if self.visual is not None and self.visual.takeover_required:
+                        raise ValueError("VISUAL_TAKEOVER_REQUIRED")
                     if self.fsm.phase is not OffboardPhase.HOLD:
                         raise ValueError("EDIT_REQUIRES_MEASURED_HOLD")
                     new_plan,new_sequence = edit_next_waypoint(
@@ -243,22 +251,38 @@ class RelativeNavigator:
                 else:
                     self.plan,self.sequence = new_plan,new_sequence
                     self.waypoint_revision += 1
+                    if self.visual is not None:
+                        self.visual.suspend_for_next()
                     self.last_waypoint_edit_result = WaypointEditResult(
                         True,self.waypoint_revision)
                 next_requested = False
             # Reject an early request, including one received at initial entry.
             if (next_requested and not just_entered and self.within
-                    and self.sequence.next_stage is not None):
+                    and self.sequence.next_stage is not None
+                    and not (self.visual is not None and self.visual.takeover_required)):
                 stage = self.sequence.next_stage
                 self.sequence = self.sequence.confirm(stage)
                 self.arrival_sample_ns = follower_sample_ns
-                position,yaw = self._desired(leader)
+                if self.visual is not None:
+                    self.visual.reset_for_next()
+                position,nominal_yaw = self._desired(leader)
+                yaw = nominal_yaw
                 self._check_target(position)
                 self.within = False
             if not due:
                 # Operator action is consumed once, not delayed or repeated.
                 # The next scheduled tick uses the latest leader observation.
                 return False
+            if self.visual is not None:
+                fault = self.visual.step(
+                    final_hold=self.sequence.status is MixedReviewStatus.FINAL_HOLD,
+                    within=self.within,
+                    tracking_error_m=math.dist(follower.position_m.as_tuple(),
+                                               self.reference.as_tuple()),
+                    observation=vision_observation, now_ns=now_ns)
+                if fault:
+                    return self.stop(fault,now_ns=now_ns,fault=True)
+                yaw = self.visual.target_yaw(nominal_yaw)
             # One continuous speed-limited line toward the live destination.
             ref,ref_yaw = self._slew(position,yaw,now_ns)
             self._check_target(ref)

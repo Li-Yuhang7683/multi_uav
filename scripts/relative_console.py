@@ -34,6 +34,10 @@ class RelativeStatus:
     tracking_error_m: float | None
     sent: int
     max_send_gap_ms: float
+    vision_phase: str | None = None
+    vision_reason: str = ""
+    vision_error_deg: float | None = None
+    vision_offset_deg: float | None = None
 
     @classmethod
     def capture(cls, navigator, follower):
@@ -42,6 +46,7 @@ class RelativeStatus:
         reference = (navigator.reference.as_tuple()
                      if navigator.reference is not None else None)
         actual = follower.position_m.as_tuple()
+        vision = getattr(navigator, "visual", None)
         return cls(
             phase=navigator.fsm.phase.value,
             active_stage=navigator.sequence.active_stage,
@@ -53,6 +58,10 @@ class RelativeStatus:
             tracking_error_m=math.dist(actual, reference) if reference is not None else None,
             sent=navigator.streamer.sent_count,
             max_send_gap_ms=navigator.streamer.get_statistics()["max_gap_ms"],
+            vision_phase=vision.phase if vision is not None else None,
+            vision_reason=vision.reason if vision is not None else "",
+            vision_error_deg=vision.error_deg if vision is not None else None,
+            vision_offset_deg=vision.offset_deg if vision is not None else None,
         )
 
 
@@ -109,4 +118,8 @@ class LineConsole:
               "Sent:", status.sent,
               "MaxSendGapMs:", round(status.max_send_gap_ms, 3),
               file=self.output, flush=True)
+        if status.vision_phase is not None:
+            print("Visual:",status.vision_phase,status.vision_reason,
+                  "ErrorDeg:",status.vision_error_deg,"OffsetDeg:",status.vision_offset_deg,
+                  file=self.output,flush=True)
         self.next_report_ns = now_ns + 1_000_000_000

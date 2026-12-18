@@ -107,3 +107,35 @@ without a valid Tag, excessive hold deviation, or trial duration completion
 latches the last command and prompts RC takeover. It cannot auto-resume.
 Use the CSV to compare measured WORLD/PX4 yaw, commanded WORLD yaw and visual
 error. This candidate is not yet flight-validated.
+
+### Relative final waypoint followed by visual yaw
+
+The original `scripts/run_uav_relative_target.py` keeps the same behavior unless
+`--visual-yaw` is supplied. The new candidate is limited to the confirmed
+body_5 camera/arm mother and body_4 Tag follower. Default/preview and
+`--check-ground` never open the visual receiver or send position targets.
+Before a visual flight, repeat the real disarmed Tag loss/recovery check
+in the actual installed geometry using `scripts/run_uav_visual_yaw.py --check-ground`.
+The existing narrow relative ground/airborne trial limits and execution lock
+remain in force; no general waypoint flight authorization is added.
+
+A current measured final arrival starts a bounded Tag wait; no vision
+correction is used before arrival, and only post-arrival fresh matching
+observations can prime the calculator. At every 20 Hz reference tick:
+`yaw_world = wrap(leader_world_yaw + waypoint_relative_yaw + vision_offset)`.
+The existing live leader-relative position calculation and XYZ slew are unchanged.
+A single sender and original world-to-PX4 heading transform are retained.
+Vision failure or trial expiry freezes the *relative* correction and requests
+RC takeover; mother-relative tracking continues until mode exit/timeout.
+An accepted next waypoint insertion during ordinary visual operation freezes the
+current offset, keeps the active waypoint pending NEXT, and resets correction
+only when the operator actually advances. The new final measured arrival may
+then activate vision again. During takeover hold new edits are rejected.
+The existing CLI does not expose live edits; this behavior is covered in
+the navigator for later WebUI integration.
+
+Explicit visual flight parameters/confirmation flags use the same limits as
+the single-aircraft visual yaw entry. The TUI additionally shows phase,
+error and correction; the exclusive CSV records both poses, measured relative
+yaw, commanded yaw, live XYZ destination/reference and TX count.
+This dual-vision candidate has not yet been flight validated.

@@ -396,6 +396,32 @@ class RelativeNavigatorTests(unittest.TestCase):
             with self.subTest(field=field,value=value), self.assertRaises((ValueError,RuntimeError)):
                 validate_execution_request(invalid)
 
+    def test_visual_trial_is_explicit_and_preserves_existing_flight_lock(self):
+        base=self.airborne_trial_args()
+        values=["--vision-sign","-1","--gain-per-s","0.3","--filter-tau-s","0.25",
+                "--deadband-deg","0.5","--max-yaw-rate-deg-s","2","--max-offset-deg","15",
+                "--duration-s","15","--vision-recovery-confirmed","--log","/tmp/vision.csv"]
+        with patch.object(runner,"execute_session") as execute, \
+             patch("communication.fleet_manager.FleetManager.open",side_effect=AssertionError("No UDP")):
+            main(base+["--visual-yaw"])
+            execute.assert_not_called()
+            with self.assertRaises(RuntimeError):
+                main(base+["--visual-yaw","--airborne-flight-test"])
+            with self.assertRaises(RuntimeError):
+                main(base+["--visual-yaw","--execute"]+values)
+            main(base+["--visual-yaw","--airborne-flight-test"]+values)
+            execute.assert_called_once()
+            args=execute.call_args.args[4]
+            self.assertEqual(runner.visual_trial_config(args).max_offset_deg,15)
+            self.assertEqual(runner.visual_trial_config(args).sign,-1)
+        parsed=parse_args(base+["--visual-yaw","--airborne-flight-test"]+values)
+        for field,value in (("visual_yaw",False),("vision_recovery_confirmed",False),
+                            ("vision_sign",1),("max_offset_deg",15.01),
+                            ("duration_s",31),("log",None),("console","line")):
+            invalid=SimpleNamespace(**{**vars(parsed),field:value})
+            with self.subTest(field=field), self.assertRaises((ValueError,RuntimeError)):
+                validate_execution_request(invalid)
+
     def test_airborne_trial_session_uses_real_navigator_and_follower_only(self):
         self.run_airborne_trial(lose_leader=False)
 

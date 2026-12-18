@@ -5,12 +5,14 @@ explicit operator-supervised ground and airborne leader trials use only the
 follower session; neither flag certifies flight or handover validation.
 """
 import argparse
+import csv
 import json
 import math
 import sys
 import tempfile
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 from pymavlink.dialects.v20 import common as mav
 from communication.fleet_manager import FleetManager
@@ -18,6 +20,7 @@ from controller.airborne_entry_readiness import AirborneEntryReadiness
 from controller.flight_feedback import read_flight_feedback
 from controller.hover_readiness import HoverReadiness
 from controller.relative_navigator import RelativeNavigator, RelativeLimits, TARGET_UPDATE_HZ
+from controller.relative_visual_yaw import RelativeVisualYawTrial
 from formation.relative_preview import IllustrativePose, illustrate_reference
 from formation.relative_task import MixedReviewPlan, HorizontalOffset, RelativeWaypoint
 from safety.safety_monitor import SafetyMonitor
@@ -28,7 +31,7 @@ from scripts.relative_tui import TerminalConsole
 from scripts.run_uav_target import HANDOVER_VERIFIED, RESET_INTERLOCK_TESTED
 from state.state_manager import StateManager
 from state.world_state_manager import WorldStateManager
-from state.yaw_state import read_yaw_feedback
+from state.yaw_state import read_yaw_feedback, yaw_error
 
 # Single-aircraft handover verification does not validate this new session.
 RELATIVE_EXECUTION_VERIFIED = False
@@ -55,6 +58,18 @@ def parse_args(argv=None):
                    help="Operator confirms physical flight area and clearance; no software geofence")
     p.add_argument("--console", choices=("line", "tui"), default="line",
                    help="Operator interface: legacy lines or fixed TUI (N + Enter, Q)")
+    p.add_argument("--visual-yaw",action="store_true",
+                   help="Opt-in automatic visual yaw after measured final relative waypoint")
+    p.add_argument("--tag-id",type=int,default=0)
+    p.add_argument("--vision-sign",type=int,choices=(-1,1))
+    p.add_argument("--gain-per-s",type=float)
+    p.add_argument("--filter-tau-s",type=float)
+    p.add_argument("--deadband-deg",type=float)
+    p.add_argument("--max-yaw-rate-deg-s",type=float)
+    p.add_argument("--max-offset-deg",type=float)
+    p.add_argument("--duration-s",type=float)
+    p.add_argument("--vision-recovery-confirmed",action="store_true")
+    p.add_argument("--log",type=Path)
     mode = p.add_mutually_exclusive_group()
     mode.add_argument("--execute", action="store_true")
     mode.add_argument("--flight-test", action="store_true",
@@ -171,6 +186,23 @@ def make_reference_limits(args):
     return RelativeLimits(args.speed,math.radians(args.yaw_rate),xy,z,math.radians(yaw))
 
 
+def visual_trial_config(args):
+    # Share the exact explicit limits of the tested single-aircraft candidate.
+    if not args.visual_yaw:
+        if (args.tag_id != 0 or args.vision_recovery_confirmed or any(
+            getattr(args,name) is not None for name in
+            ("vision_sign","gain_per_s","filter_tau_s","deadband_deg",
+             "max_yaw_rate_deg_s","max_offset_deg","duration_s","log"))):
+            raise ValueError("Vision parameters require --visual-yaw")
+        return None
+    if (args.leader,args.follower) != ("body_5","body_4"):
+        raise RuntimeError("Vision candidate requires camera mother body_5 and Tag follower body_4")
+    if execution_requested(args) and args.console != "tui":
+        raise RuntimeError("Visual flight requires the TUI console")
+    from scripts.run_uav_visual_yaw import parameters
+    return parameters(SimpleNamespace(**{**vars(args),"flight_test":execution_requested(args)}))
+
+
 def validate_execution_request(args):
     """Keep initial trials distinct from general verified execution."""
     if args.check_airborne:
@@ -213,6 +245,7 @@ def validate_execution_request(args):
             raise ValueError(f"First flight test requires explicit speed <= 0.3 m/s and yaw rate <= {yaw_cap} deg/s")
     if execution_requested(args) and args.site_confirmed is not True:
         raise RuntimeError("Manual physical site confirmation required for flight")
+    visual_trial_config(args)
 
 
 def execute_session(fleet, world, plan, guard, args, limits):
@@ -235,10 +268,33 @@ def execute_session(fleet, world, plan, guard, args, limits):
     airborne_entry = (None if args.leader_on_ground
                       else AirborneEntryReadiness(guard))
     client = fleet.get_client(plan.follower_vehicle_id)
+    params = visual_trial_config(args)
+    trial = (None if params is None else RelativeVisualYawTrial(
+        params,tag_id=args.tag_id,duration_s=args.duration_s))
     nav = RelativeNavigator(plan,world.transforms[plan.follower_vehicle_id],guard,
-                            client.send_local_position_target,limits)
-    fleet.open()
+                            client.send_local_position_target,limits,
+                            **({"visual_trial":trial} if trial is not None else {}))
+    receiver = vision = log_stream = writer = None
+    next_log_flush_ns = 0
     try:
+        if trial is not None:
+            from vision.read_only_receiver import ReadOnlyVisionReceiver
+            from vision.target_stream import LatestVisionTarget
+            # Exclusive local log, before authorizing or sending any setpoints.
+            log_stream = args.log.open("x",newline="",encoding="utf-8")
+            writer = csv.writer(log_stream)
+            writer.writerow(["elapsed_s","stage","vision_phase","vision_reason",
+                "leader_x","leader_y","leader_z","leader_yaw_world_deg",
+                "follower_x","follower_y","follower_z","follower_yaw_world_deg",
+                "follower_yaw_relative_deg","target_x","target_y","target_z",
+                "reference_x","reference_y","reference_z","target_yaw_world_deg",
+                "reference_yaw_world_deg","vision_error_deg","vision_age_ms",
+                "visual_offset_deg","tx_count"])
+            log_stream.flush()
+            vision = LatestVisionTarget(max_age_ms=params.max_age_ms)
+            receiver = ReadOnlyVisionReceiver(vision)
+            receiver.start()
+        fleet.open()
         prepared = prepare_pair(world,fleet,plan,monitor,args.feedback_age_ms)
         if args.flight_test or args.airborne_flight_test:
             # Recheck coordinates before asking for manual takeoff; actual
@@ -289,11 +345,15 @@ def execute_session(fleet, world, plan, guard, args, limits):
             raise RuntimeError("Position hover timeout")
         if isinstance(console, TerminalConsole):
             console.open()
+        origin_ns = now
         while not nav.terminated:
             # Poll feedback continuously, but do not sleep past the next
             # 50 ms target/send deadline if there is no incoming telemetry.
             until_send = max(0.0,(nav.streamer.next_send_ns-time.monotonic_ns())/1e9)
             world.update_many(fleet.poll(timeout=min(.005,until_send)))
+            # Snapshot first; then use a shared monotonic tick no earlier than
+            # the observed local receipt timestamp.
+            observation = vision.observation() if vision is not None else None
             now = time.monotonic_ns()
             (leader,ls,lf,lc),(follower,fs,ff,fc) = read_pair(
                 world,fleet,plan,monitor,now,args.feedback_age_ms)
@@ -304,13 +364,30 @@ def execute_session(fleet, world, plan, guard, args, limits):
             if command is OperatorCommand.STOP:
                 nav.stop("OPERATOR_STOP",now_ns=now)
                 break
-            nav.update(leader,follower,ff,now_ns=now,
+            sent = nav.update(leader,follower,ff,now_ns=now,
                        follower_sample_ns=fs.world.timestamp.receive_time_ns,
-                       next_requested=command is OperatorCommand.NEXT)
+                       next_requested=command is OperatorCommand.NEXT,
+                       vision_observation=observation)
+            if sent and writer is not None:
+                writer.writerow([(now-origin_ns)/1e9,nav.sequence.active_stage,
+                    trial.phase,trial.reason,*leader.position_m.as_tuple(),
+                    math.degrees(leader.yaw_rad),*follower.position_m.as_tuple(),
+                    math.degrees(follower.yaw_rad),
+                    math.degrees(yaw_error(follower.yaw_rad,leader.yaw_rad)),
+                    *nav.target.as_tuple(),*nav.reference.as_tuple(),
+                    math.degrees(nav.target_yaw),math.degrees(nav.reference_yaw),
+                    trial.error_deg,trial.age_ms,trial.offset_deg,nav.streamer.sent_count])
+                if now>=next_log_flush_ns:
+                    log_stream.flush()
+                    next_log_flush_ns=now+1_000_000_000
             console.report(nav,follower,now_ns=now)
         if isinstance(console, TerminalConsole):
             console.close()
         print("Session result:",nav.reason)
+        if trial is not None:
+            print("Visual stage:",trial.phase,trial.reason,
+                  "OffsetDeg:",round(trial.offset_deg,3),
+                  "TX:",nav.streamer.get_statistics())
         if nav.reason not in ("MODE_EXIT","OPERATOR_STOP"):
             raise RuntimeError("Relative session ended: "+nav.reason)
     finally:
@@ -318,9 +395,17 @@ def execute_session(fleet, world, plan, guard, args, limits):
             nav.stop()
             fleet.close()
         finally:
-            if isinstance(console, TerminalConsole):
-                console.close()
-            print("[STOP] Position transmission stopped; use RC takeover / native failsafe")
+            try:
+                if receiver is not None:
+                    receiver.stop()
+            finally:
+                try:
+                    if log_stream is not None:
+                        log_stream.close()
+                finally:
+                    if isinstance(console, TerminalConsole):
+                        console.close()
+                    print("[STOP] Position transmission stopped; use RC takeover / native failsafe")
 
 
 def preview_ground_endpoints(plan, leader, follower):
@@ -488,6 +573,10 @@ def main(argv=None):
             client = fleet.get_client(name)
             print(name,client.local_address,"->",client.remote_address)
         print("Plan:",plan)
+        if args.visual_yaw:
+            print("[VISION] Automatic final measured arrival; only relative yaw corrected")
+            print("[VISION] Camera mother body_5 / Tag follower body_4")
+            print("[VISION] Candidate parameters:",visual_trial_config(args))
         print("Stages: ALIGN_YAW ASCEND TRANSIT DESCEND",
               *("P"+str(i+1) for i in range(len(plan.waypoints))))
         if args.check_ground:
