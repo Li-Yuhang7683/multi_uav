@@ -1,5 +1,5 @@
 {
-    "ground_ip": "192.168.31.66",
+    "ground_ip": "192.168.32.10",
     "source_system_id": 245,
     "source_component_id": 190,
     "heartbeat_rate_hz": 10,
@@ -9,7 +9,7 @@
             "enabled": true,
             "sys_id": 4,
             "comp_id": 1,
-            "ip": "192.168.31.28",
+            "ip": "192.168.32.28",
             "remote_port": 14550,
             "local_port": 14551
         },
