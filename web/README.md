@@ -7,7 +7,7 @@
 在地面电脑的 `multi-uav` 环境中：
 
 ```bash
-python -m pip install -r web/requirements.txt
+python -m pip install -r requirements.txt -r web/requirements.txt
 cd web/frontend
 npm install --no-package-lock
 npm run build
