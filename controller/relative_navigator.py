@@ -12,6 +12,7 @@ from controller.setpoint_streamer import SetpointStreamer
 from formation.relative_preview import IllustrativePose, illustrate_reference
 from formation.relative_sequence import MixedSequenceReview, MixedReviewStatus
 from formation.relative_task import HorizontalOffset, MixedReviewPlan
+from formation.relative_waypoint_edit import WaypointEditResult, edit_next_waypoint
 from localization.models import finite_number
 from state.vehicle_state import Vector3
 from state.yaw_state import wrap_angle, yaw_error, world_to_local_yaw
@@ -54,6 +55,8 @@ class RelativeNavigator:
         self.fsm = OffboardStateMachine()
         self.streamer = SetpointStreamer(sender, frequency_hz=TARGET_UPDATE_HZ)
         self.sequence = MixedSequenceReview(len(plan.waypoints))
+        self.waypoint_revision = 0
+        self.last_waypoint_edit_result = None
         self.entry = None
         self.reference = None
         self.reference_yaw = None
@@ -176,7 +179,7 @@ class RelativeNavigator:
         return result,new_yaw
 
     def update(self, leader, follower, feedback, *, now_ns,
-               follower_sample_ns, next_requested=False):
+               follower_sample_ns, next_requested=False, waypoint_edit=None):
         """Refresh the live destination at the 20 Hz send tick.
 
         Slew the last transmitted reference directly toward the current destination.
@@ -217,13 +220,32 @@ class RelativeNavigator:
             # One clock for the target generator and existing sender. Keep
             # the fast telemetry loop independent, including immediate mode exit.
             due = now_ns >= self.streamer.next_send_ns
-            if not due and not next_requested:
+            if not due and not next_requested and waypoint_edit is None:
                 return False
             position,yaw = self._desired(leader)
             self._check_target(position)
             self.within = self.entry is not None and self._at_target(follower,position,yaw,follower_sample_ns)
             if self.within and self.sequence.status is MixedReviewStatus.REVIEWING:
                 self.sequence = self.sequence.record_mock_arrival(self.sequence.active_stage)
+            # Edits are processed on the navigation owner thread against the
+            # latest measured arrival. An edit never activates the new point;
+            # a simultaneous NEXT is consumed and requires a later confirmation.
+            if waypoint_edit is not None:
+                try:
+                    if self.fsm.phase is not OffboardPhase.HOLD:
+                        raise ValueError("EDIT_REQUIRES_MEASURED_HOLD")
+                    new_plan,new_sequence = edit_next_waypoint(
+                        self.plan,self.sequence,self.waypoint_revision,waypoint_edit,
+                        within=self.within)
+                except ValueError as exc:
+                    self.last_waypoint_edit_result = WaypointEditResult(
+                        False,self.waypoint_revision,str(exc))
+                else:
+                    self.plan,self.sequence = new_plan,new_sequence
+                    self.waypoint_revision += 1
+                    self.last_waypoint_edit_result = WaypointEditResult(
+                        True,self.waypoint_revision)
+                next_requested = False
             # Reject an early request, including one received at initial entry.
             if (next_requested and not just_entered and self.within
                     and self.sequence.next_stage is not None):

@@ -1,0 +1,33 @@
+name: WebUI offline build
+on:
+  push:
+    paths:
+      - 'web/**'
+      - 'vision/**'
+      - 'formation/**'
+      - 'tests/test_web_api_preview.py'
+      - '.github/workflows/webui-offline.yml'
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  webui:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.10.12'
+      - run: python -m pip install -r web/requirements.txt httpx==0.28.1
+      - run: PYTHONPATH=. python -m unittest discover -s tests -p 'test_web_api_preview.py' -v
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: npm install --no-package-lock --no-audit --no-fund
+        working-directory: web/frontend
+      - run: npm run build
+        working-directory: web/frontend
