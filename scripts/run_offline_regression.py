@@ -42,6 +42,7 @@ CASES = (
     "tests/test_relative_waypoint_edit.py",
     "tests/test_vision_target_stream.py",
     "tests/test_web_mission_preview.py",
+    "tests/test_visual_yaw_preview.py",
 )
 
 

@@ -7,6 +7,7 @@ from fastapi.responses import PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 from web.mission_preview import MissionPreview
 from vision.target_stream import LatestVisionTarget
+from vision.yaw_alignment_preview import direction_hint
 from vision.read_only_receiver import ReadOnlyVisionReceiver
 
 
@@ -49,6 +50,14 @@ def create_app(*, enable_vision=False):
     def edit(body: dict):
         return handle(lambda: workspace.edit(body["revision"],body["action"],
                                              body["expected_stage"],body["point"]))
+
+    @app.post("/api/visual-yaw/{action}")
+    def visual_yaw(action: str, body: dict):
+        return handle(lambda: workspace.visual_yaw_action(body["revision"],action,body))
+
+    @app.post("/api/visual-direction-review")
+    def direction_review(body: dict):
+        return handle(lambda: direction_hint(body["before"],body["after"]))
 
     dist=Path(__file__).resolve().parent/"frontend"/"dist"
     if dist.is_dir():

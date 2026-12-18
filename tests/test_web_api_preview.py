@@ -31,6 +31,36 @@ class PreviewApiTests(unittest.TestCase):
             self.assertEqual(m["next_stage"],"P1")
             self.assertEqual(client.post("/api/next-waypoint",json=payload).status_code,409)
 
+    def test_visual_yaw_rehearsal(self):
+        with TestClient(create_app()) as client:
+            m=client.get("/api/state").json()["mission"]
+            def post(path,**data):
+                r=client.post(path,json=dict(revision=data.pop("revision",m["revision"]),**data))
+                self.assertEqual(r.status_code,200,r.text)
+                return r.json()
+            params=dict(sign=-1,gain_per_s=1,filter_tau_s=0,deadband_deg=0,max_rate_deg_s=5,max_offset_deg=15)
+            self.assertEqual(client.post("/api/visual-yaw/start",json=dict(revision=0,parameters=params)).status_code,409)
+            m=post("/api/rehearsal/start")
+            for _ in range(4):
+                m=post("/api/rehearsal/next")
+                m=post("/api/rehearsal/simulate_arrival")
+            m=post("/api/visual-yaw/start",parameters=params)
+            self.assertFalse(m["flight_commands_enabled"])
+            m=post("/api/visual-yaw/sample",valid=True,error_deg=1,samples=20)
+            offset=m["visual_yaw"]["offset_deg"]
+            self.assertAlmostEqual(offset,.95)
+            m=post("/api/visual-yaw/sample",valid=False,samples=20)
+            self.assertEqual(m["visual_yaw"]["offset_deg"],offset)
+            self.assertIsNone(m["visual_yaw"]["filtered_error_deg"])
+            self.assertEqual(client.post("/api/visual-yaw/sample",json=dict(revision=m["revision"]-1,valid=True,error_deg=1)).status_code,409)
+            result=client.post("/api/visual-direction-review",json=dict(
+                before=dict(world_deg=0,px4_deg=0,visual_error_deg=0),
+                after=dict(world_deg=10,px4_deg=-10,visual_error_deg=-10)))
+            self.assertEqual(result.status_code,200,result.text)
+            self.assertEqual(result.json()["suggested_sign"],-1)
+            m=post("/api/visual-yaw/stop")
+            self.assertIsNone(m["visual_yaw"])
+
 
 if __name__=="__main__":
     unittest.main()

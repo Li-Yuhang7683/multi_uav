@@ -3,12 +3,23 @@ import {computed,onMounted,onUnmounted,ref} from 'vue'
 type Point={forward_m:number,left_m:number,up_m:number,relative_yaw_deg:number}
 type Plan={leader_vehicle_id:string,follower_vehicle_id:string,frame_id:string,relative_yaw_deg:number,upper_height_m:number,first_horizontal:{forward_m:number,left_m:number},lower_height_m:number,waypoints:Point[]}
 type Limits={speed_mps:number,yaw_rate_deg_s:number,xy_tolerance_m:number,z_tolerance_m:number,yaw_tolerance_deg:number,feedback_age_ms:number}
-type Mission={revision:number,started:boolean,plan:Plan,limits:Limits,stage:string|null,next_stage:string|null,status:string,can_edit_next:boolean,can_confirm:boolean,can_simulate_arrival:boolean}
+type YawParams={sign:number|'',gain_per_s:number,filter_tau_s:number,deadband_deg:number,max_rate_deg_s:number,max_offset_deg:number,max_age_ms:number}
+type YawPreview={nominal_relative_yaw_deg:number,relative_target_yaw_deg:number,offset_deg:number,raw_error_deg:number|null,filtered_error_deg:number|null,saturated:boolean,reason:string,parameters:YawParams}
+type Mission={revision:number,started:boolean,plan:Plan,limits:Limits,stage:string|null,next_stage:string|null,status:string,can_edit_next:boolean,can_confirm:boolean,can_simulate_arrival:boolean,can_start_visual_yaw:boolean,visual_yaw:YawPreview|null}
 type Vision={connected:boolean,usable:boolean,age_ms:number|null,reason:string,target:null|{frame_id:number,tag_id:number,stamp_ns:number,tag_xyz_mm:number[],arm_yaw_deg:number,aircraft_yaw_deg:number,yaw_error_deg:number,yaw_ok:boolean}}
 const mission=ref<Mission|null>(null), vision=ref<Vision|null>(null)
 const draft=ref<Plan|null>(null), limits=ref<Limits|null>(null)
 const point=ref<Point>({forward_m:2,left_m:0,up_m:.5,relative_yaw_deg:90})
 const busy=ref(false), error=ref(''), connection=ref(false)
+const yawParams=ref<YawParams>({sign:'',gain_per_s:1,filter_tau_s:.25,deadband_deg:.5,max_rate_deg_s:5,max_offset_deg:15,max_age_ms:200})
+const yawFields=[['gain_per_s','积分增益 / s⁻¹'],['filter_tau_s','滤波时间常数 / s'],['deadband_deg','误差死区 / °'],['max_rate_deg_s','补偿速率上限 / °/s'],['max_offset_deg','累计补偿上限 / °']] as const
+const syntheticYaw=ref(1)
+type DirectionSample={world_deg:number|'',px4_deg:number|'',visual_error_deg:number|''}
+const before=ref<DirectionSample>({world_deg:'',px4_deg:'',visual_error_deg:''})
+const after=ref<DirectionSample>({world_deg:'',px4_deg:'',visual_error_deg:''})
+const dirFields=[['world_deg','WORLD_FLU'],['px4_deg','PX4'],['visual_error_deg','视觉误差']] as const
+const review=ref<null|{deltas_deg:Record<string,number>,suggested_sign:number|null,reason:string}>(null)
+const canReview=computed(()=>[...Object.values(before.value),...Object.values(after.value)].every(v=>typeof v==='number'&&Number.isFinite(v)))
 const actions:Record<string,string>={ALIGN_YAW:'航向对齐',ASCEND:'上升',TRANSIT:'平移',DESCEND:'下降'}
 const fields=[['forward_m','X / m'],['left_m','Y / m'],['up_m','Z / m'],['relative_yaw_deg','Yaw / °']] as const
 const limitFields=[['speed_mps','参考速度 / m/s'],['yaw_rate_deg_s','航向参考角速度 / °/s'],['xy_tolerance_m','水平容差 / m'],['z_tolerance_m','高度容差 / m'],['yaw_tolerance_deg','航向容差 / °'],['feedback_age_ms','反馈年龄 / ms']] as const
@@ -45,6 +56,8 @@ async function saveStart(start:boolean){await submit(async()=>{
 })}
 async function action(name:string){await submit(async()=>{if(mission.value)adopt(await fetchJson('/api/rehearsal/'+name,'POST',{revision:mission.value.revision}),name==='reset')})}
 async function edit(action:string){await submit(async()=>{if(mission.value)adopt(await fetchJson('/api/next-waypoint','POST',{revision:mission.value.revision,expected_stage:mission.value.stage,action,point:point.value}))})}
+async function yawAction(name:string,data:object={}){await submit(async()=>{if(mission.value)adopt(await fetchJson('/api/visual-yaw/'+name,'POST',{revision:mission.value.revision,...data}))})}
+async function reviewDirection(){await submit(async()=>{review.value=await fetchJson('/api/visual-direction-review','POST',{before:before.value,after:after.value})})}
 </script>
 
 <template>
@@ -93,7 +106,46 @@ async function edit(action:string){await submit(async()=>{if(mission.value)adopt
           <div><small>Yaw Error / °</small><strong>{{vision?.target?.yaw_error_deg?.toFixed(2)??'—'}}</strong></div>
         </div>
         <div class="detail"><span>Tag ID: {{vision?.target?.tag_id??'—'}}</span><span>数据年龄: {{vision?.age_ms??'—'}} ms</span><span>Yaw OK: {{vision?.target?.yaw_ok??'—'}}</span></div>
-        <div class="notice">目标位姿与相机外参待标定。视觉微调控制未启用；当前只订阅和显示目标数据。</div>
+        <div class="notice">实际 SSE 仅用于观测，不参与下方合成数据演练。XYZ 期望位置与外参仍待标定。</div>
+      </section>
+      <section class="panel">
+        <div class="panel-head"><h2>视觉 Yaw 外环演练</h2><span class="pill amber">合成数据 · 不控制飞机</span></div>
+        <p class="subtle">最终航点保持后启动。XYZ 与任务队列不变，仅计算 WORLD_FLU 相对航向补偿。</p>
+        <fieldset :disabled="!!mission.visual_yaw||busy">
+          <div class="formgrid">
+            <label>视觉航向方向<select v-model.number="yawParams.sign"><option value="">请选择方向（仅演练）</option><option :value="1">+1 同向</option><option :value="-1">−1 反向</option></select></label>
+            <label v-for="[key,label] in yawFields" :key="key">{{label}}<input type="number" step="any" v-model.number="yawParams[key]"></label>
+          </div>
+        </fieldset>
+        <p class="subtle">默认数值仅是演练参数，尚未通过真实飞机响应验证。</p>
+        <div v-if="!mission.visual_yaw" class="actions"><button :disabled="busy||!connection||!mission.can_start_visual_yaw||yawParams.sign===''" @click="yawAction('start',{parameters:yawParams})">进入视觉 Yaw 演练</button></div>
+        <template v-else>
+          <div class="metrics">
+            <div><small>名义相对 Yaw / °</small><strong>{{mission.visual_yaw.nominal_relative_yaw_deg.toFixed(2)}}</strong></div>
+            <div><small>累计补偿 / °</small><strong>{{mission.visual_yaw.offset_deg.toFixed(2)}}</strong></div>
+            <div><small>相对 Yaw 候选 / °</small><strong>{{mission.visual_yaw.relative_target_yaw_deg.toFixed(2)}}</strong></div>
+            <div><small>滤波误差 / °</small><strong>{{mission.visual_yaw.filtered_error_deg?.toFixed(2)??'—'}}</strong></div>
+          </div>
+          <div class="detail"><span>状态：{{mission.visual_yaw.reason}}</span><span>补偿饱和：{{mission.visual_yaw.saturated?'是':'否'}}</span></div>
+          <label>合成视觉误差 / °<input type="number" step=".1" v-model.number="syntheticYaw"></label>
+          <div class="actions">
+            <button :disabled="busy||!connection" @click="yawAction('sample',{valid:true,error_deg:syntheticYaw,samples:20})">模拟 1 秒误差</button>
+            <button class="secondary" :disabled="busy||!connection" @click="yawAction('sample',{valid:false,samples:20})">模拟丢标 1 秒</button>
+            <button class="secondary" :disabled="busy||!connection" @click="yawAction('stop')">退出演练</button>
+          </div>
+        </template>
+      </section>
+      <section class="panel">
+        <div class="panel-head"><h2>地面航向方向核验</h2><span class="pill amber">人工录入</span></div>
+        <p class="subtle">两机未解锁、母机和机械臂保持不动。记录子机旋转前后的三组角度；工具只给出符号建议，不启用飞行控制。</p>
+        <div class="formgrid">
+          <label v-for="[key,label] in dirFields" :key="'before-'+key">旋转前 {{label}} / °<input type="number" step="any" v-model.number="before[key]" @input="review=null"></label>
+          <label v-for="[key,label] in dirFields" :key="'after-'+key">旋转后 {{label}} / °<input type="number" step="any" v-model.number="after[key]" @input="review=null"></label>
+        </div>
+        <div class="actions"><button class="secondary" :disabled="busy||!connection||!canReview" @click="reviewDirection">计算方向建议</button></div>
+        <div v-if="review" class="notice">WORLD Δ {{review.deltas_deg.world_deg.toFixed(2)}}° · PX4 Δ {{review.deltas_deg.px4_deg.toFixed(2)}}° · 视觉 Δ {{review.deltas_deg.visual_error_deg.toFixed(2)}}°。
+          {{review.suggested_sign===null?'数据不充分或角度不一致，请复核。':'建议方向 '+(review.suggested_sign===1?'+1':'−1')+'；需人工复核真实量测。'}}
+        </div>
       </section>
     </div>
     <div v-if="error" role="alert" class="error">{{error}}</div>
