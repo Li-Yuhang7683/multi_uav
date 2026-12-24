@@ -2,11 +2,37 @@
 
 日常使用只需启动一个服务。Windows 浏览器打开 [实机工作台](http://localhost:8080/)，本机免输访问码。**如果能看到「本机服务在线」或已有会话，可以直接使用，无需再次启动。**
 
+## 首次克隆或换电脑
+
+已有可用工作台的电脑可直接跳到第 1 步。新环境使用 WSL2、Ubuntu 24.04、Miniforge 或 Conda、Node.js 和 npm。以下命令从已检出的仓库根目录执行。本机使用 `/home/lyh/multi_uav`，其他电脑请按实际路径调整。先检查当前分支和环境。
+
+```bash
+git branch --show-current
+git log -1 --oneline
+conda env list
+node --version
+npm --version
+```
+
+交接分支为 `feature/v1-dual-visual-yaw`。仅在环境缺失时执行 `conda create -n multi-uav python=3.10 pip`。首次部署还需要构建前端，仓库不包含 `node_modules` 和 `dist`。
+
+```bash
+conda activate multi-uav
+python -m pip install -r requirements.txt -r web/requirements.txt
+python -m pip check
+npm --prefix web/frontend install --no-package-lock
+npm --prefix web/frontend run build
+```
+
+**启动前先决定是否需要恢复方案。** 若需保留选择和历史，按[方案库存档说明](archives/webui/README.md)恢复整库后再启动。若只想新增一套方案，启动后用「飞机配置 → 方案管理 → 导入 JSON」。缺少本机方案文件时工作台会载入项目默认配置，Git 中的四航点存档不会自动启用。
+
 ## 1. 启动服务
 
 以下两种方式任选一种。
 
 **在 Windows PowerShell 中直接启动**
+
+以下为本机发行版和用户。其他电脑可用 `wsl.exe --list --verbose` 核对名称。
 
 ```powershell
 wsl.exe -d Ubuntu-24.04 -u lyh --exec /home/lyh/multi_uav/start_webui.sh
@@ -24,7 +50,7 @@ cd /home/lyh/multi_uav
 ## 2. 在 Windows 浏览器中检查
 
 1. 打开 **[http://localhost:8080/](http://localhost:8080/)**。若浏览器显示旧界面，先保存草稿，再按 `Ctrl + F5`。
-2. 确认顶部为「实机飞行」，检查当前方案、母机、子机和航点。首次启动时显示「未连接」属于正常状态。
+2. 确认顶部为「实机飞行」，检查当前方案、母机、子机和航点。首次启动时显示「未连接」属于正常状态。若恢复了 2026-12-24 整库，应看到「四航点视觉对接」v49、母机 `body_8` 和子机 `body_4`。新机的接管验证须按本机实际记录另行核对。
 3. **只查看界面时到此为止。** 打开页面不会连接设备。「连接视觉板卡」会启动视觉预览。「一键连接地面遥测」会连接两架飞机和视觉板卡。任务启动需要另行确认。
 
 服务只监听本机 `127.0.0.1:8080`。请在可信电脑上使用，保持单进程，不使用热重载、局域网地址或开发代理。
@@ -64,4 +90,4 @@ fi
 npm --prefix web/frontend run build && ./start_webui.sh
 ```
 
-已保存方案位于 `web/.local/workbench.json`，接管验证记录位于 `web/.local/workbench.handover.json`，最近五次飞行日志在 `logs/flights/`。重启前请保存需要保留的草稿。设备配置、实机授权和日志说明见 [工作台使用说明](web/README.md)。
+已保存方案位于 `web/.local/workbench.json`，接管验证记录位于 `web/.local/workbench.handover.json`，最近五次飞行日志在 `logs/flights/`。重启前请保存需要保留的草稿。设备配置、实机授权和日志说明见[工作台使用说明](web/README.md)。实际验证范围和未完成工作见[项目交接](docs/V1_PROJECT_HANDOVER.md)。
