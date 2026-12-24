@@ -1,0 +1,65 @@
+{
+  "version": 11,
+  "ground": {
+    "ground_ip": "192.168.32.10",
+    "source_system_id": 245,
+    "source_component_id": 190,
+    "heartbeat_rate_hz": 10
+  },
+  "aircraft": {
+    "body_5": {
+      "role": "leader",
+      "label": "",
+      "enabled": true,
+      "comp_id": 1,
+      "sys_id": 5,
+      "ip": "192.168.32.41",
+      "local_port": 14552,
+      "remote_port": 14550,
+      "frame_check": "7283b228c09abbcb998d9a80b34eaa51c450c91689dbfd0ffd15505002b02b42"
+    },
+    "body_4": {
+      "role": "follower",
+      "label": "",
+      "enabled": true,
+      "comp_id": 1,
+      "sys_id": 4,
+      "ip": "192.168.32.28",
+      "local_port": 14551,
+      "remote_port": 14550,
+      "frame_check": "7283b228c09abbcb998d9a80b34eaa51c450c91689dbfd0ffd15505002b02b42"
+    }
+  },
+  "leader": "body_5",
+  "follower": "body_4",
+  "points": [
+    {
+      "name": "航向对齐",
+      "x": "hold",
+      "y": "hold",
+      "z": "hold",
+      "yaw": 90
+    },
+    {
+      "name": "上升",
+      "x": "hold",
+      "y": "hold",
+      "z": 1.3,
+      "yaw": "hold"
+    },
+    {
+      "name": "平移",
+      "x": 2,
+      "y": 0,
+      "z": 1.3,
+      "yaw": 90
+    },
+    {
+      "name": "下降",
+      "x": 2,
+      "y": 0,
+      "z": 0.5,
+      "yaw": 90
+    }
+  ]
+}
