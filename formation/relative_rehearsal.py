@@ -12,6 +12,7 @@ from controller.setpoint_streamer import SetpointStreamer
 from .relative_preview import IllustrativePose, illustrate, illustrate_reference
 from .relative_sequence import SequenceReview, ReviewStatus, MixedSequenceReview
 from .relative_task import MixedReviewPlan, HorizontalOffset
+from .relative_tolerance import within_arrival_tolerance
 
 
 class MockOutcome(Enum):
@@ -172,7 +173,7 @@ class MixedReferenceRehearsal:
             kwargs["held_world_height_m"] = self._held_world_height_m
         elif mode == "RELATIVE_XYZ":
             if self._review.active_stage == "DESCEND":
-                kwargs["horizontal"] = plan.first_horizontal
+                kwargs["horizontal"] = plan.descent_xy
                 kwargs["relative_height_m"] = plan.lower_height_m
             else:
                 point = plan.waypoints[int(self._review.active_stage[1:]) - 1]
@@ -424,9 +425,10 @@ class RelativeSessionRehearsal:
             raise ValueError("Invalid illustrative pose error")
         return RelativeArrivalReview(
             self.review.active_stage, horizontal, vertical, heading,
-            horizontal <= horizontal_tolerance_m
-            and vertical <= vertical_tolerance_m
-            and abs(heading) <= yaw_tolerance_rad)
+            within_arrival_tolerance(horizontal, vertical, heading,
+                                     xy_tolerance_m=horizontal_tolerance_m,
+                                     z_tolerance_m=vertical_tolerance_m,
+                                     yaw_tolerance_rad=yaw_tolerance_rad))
 
     def fault(self, reason):
         self._capture._end(EntryReviewPhase.FAULT, reason)

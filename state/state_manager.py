@@ -35,10 +35,7 @@ from .vehicle_state import (
     WorldKinematicState,
     VehicleState,
 )
-
-
-MAX_RESET_POSITION_JUMP_M = 0.10
-
+from .odometry_reset import MAX_RESET_POSITION_JUMP_M, MAX_RESET_YAW_JUMP_DEG
 
 
 def validate_reset_history(
@@ -121,7 +118,7 @@ def validate_reset_history(
             jump is None
             or not math.isfinite(jump)
             or jump < 0.0
-            or jump > 0.10
+            or jump > MAX_RESET_POSITION_JUMP_M
         ):
             raise RuntimeError(
                 name + ":RESET_POSITION_EXCEEDS_10CM"
@@ -131,7 +128,7 @@ def validate_reset_history(
             yaw_delta is None
             or not math.isfinite(yaw_delta)
             or yaw_delta < 0.0
-            or yaw_delta > 5.0
+            or yaw_delta > MAX_RESET_YAW_JUMP_DEG
         ):
             raise RuntimeError(
                 name + ":RESET_YAW_DISCONTINUITY"
@@ -172,12 +169,12 @@ def validate_reset_history(
         total_p += jump
         total_y += yaw_delta
 
-        if total_p > 0.10:
+        if total_p > MAX_RESET_POSITION_JUMP_M:
             raise RuntimeError(
                 name + ":CUMULATIVE_RESET_POSITION_EXCEEDED"
             )
 
-        if total_y > 5.0:
+        if total_y > MAX_RESET_YAW_JUMP_DEG:
             raise RuntimeError(
                 name + ":CUMULATIVE_RESET_YAW_EXCEEDED"
             )
@@ -220,6 +217,7 @@ class StateManager:
         # 每架飞机、每种消息独立记录时间戳
         self._last_source_time = {}
         self._last_receive_time = {}
+        self._last_odometry = {}
 
         for name in fleet.vehicle_names:
 
@@ -255,7 +253,7 @@ class StateManager:
 
         return self.states[name]
 
-    def update(self, received: ReceivedMessage) -> bool:
+    def update(self, received: ReceivedMessage, *, reset_review=None) -> bool:
         """处理一条 MAVLink 消息。"""
 
         name = received.vehicle_name
@@ -292,10 +290,20 @@ class StateManager:
 
         # 检查每类消息的时间顺序
         if not self._check_timestamp(received):
-
+            # A changed counter cannot be silently dropped as a duplicate
+            # when the two poses have no trustworthy time ordering.
+            if (reset_review is not None and msg_type == "ODOMETRY"
+                    and getattr(msg, "reset_counter", None) is not None
+                    and msg.reset_counter != state.reset.odometry_reset_counter):
+                self.stats["ESTIMATOR_RESET"] += 1
+                reset_review.check(state, self._last_odometry.get(name), received,
+                                   timestamp_valid=False)
             return False
 
-        updated = handler(state, received)
+        if msg_type == "ODOMETRY":
+            updated = handler(state, received, reset_review=reset_review)
+        else:
+            updated = handler(state, received)
 
         if updated:
 
@@ -866,6 +874,8 @@ class StateManager:
         self,
         state,
         received,
+        *,
+        reset_review=None,
     ) -> bool:
 
         msg = received.message
@@ -883,6 +893,8 @@ class StateManager:
         counter = int(counter)
 
         previous = state.reset.odometry_reset_counter
+        prior = self._last_odometry.get(state.name)
+        self._last_odometry[state.name] = received
 
         if (
             previous is not None
@@ -890,6 +902,17 @@ class StateManager:
         ):
 
             self.stats["ESTIMATOR_RESET"] += 1
+
+            if reset_review is not None:
+                # Never refresh local position, yaw or estimator timestamps
+                # with the odometry counter's receipt timestamp.
+                keep = reset_review.check(state, prior, received)
+                if not keep:
+                    state.local = LocalKinematicState()
+                    state.world = WorldKinematicState()
+                    state.estimator = EstimatorState()
+                state.reset = ResetState(counter, self._timestamp(received))
+                return True
 
             self._pending_reset_checks[state.name] = {
                 "event_id": self.stats["ESTIMATOR_RESET"],

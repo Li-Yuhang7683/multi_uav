@@ -16,6 +16,7 @@ backups/
 *.bak.*
 
 # Runtime logs
+web/.local/
 logs/
 *.log
 

@@ -76,6 +76,16 @@ class RelativeManualSiteTests(unittest.TestCase):
         self.coordinates=self.validator.check_target(Vector3(0,0,float("nan")))
         self.assertIn("POSITION_COORDINATES_INVALID",self.authorize().reasons)
 
+    def test_auto_takeoff_needs_explicit_support_and_hover_proof(self):
+        self.feedback.main_mode = 4
+        self.feedback.sub_mode = 2
+        self.assertFalse(self.authorize().authorized)
+        self.assertTrue(self.authorize(allow_takeoff=True).authorized)
+        self.assertFalse(self.authorize(allow_takeoff=True, stable_hover=False).authorized)
+        for sub in (None, 0, 1, 3, 4, 5, 6, 8):
+            self.feedback.sub_mode = sub
+            self.assertFalse(self.authorize(allow_takeoff=True).authorized)
+
 
 if __name__=="__main__":
     unittest.main()

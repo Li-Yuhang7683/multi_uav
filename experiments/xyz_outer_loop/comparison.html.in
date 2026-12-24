@@ -1,0 +1,274 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none';style-src 'unsafe-inline';script-src 'unsafe-inline';connect-src 'none'">
+<title>XYZ 位置外环 · 独立仿真</title>
+<style>
+:root{color-scheme:light dark;--background:Canvas;--foreground:CanvasText;--border:color-mix(in srgb,CanvasText 15%,Canvas);--muted-foreground:color-mix(in srgb,CanvasText 72%,Canvas);--viz-series-1:light-dark(#43536c,#becded);--viz-series-2:light-dark(#bd520c,#ffab65);--viz-series-3:light-dark(#00786d,#53d8c3);--viz-series-4:light-dark(#663cca,#bc9bff)}
+*{box-sizing:border-box}
+body{font:15px/1.55 system-ui,"Microsoft YaHei",sans-serif;color:var(--foreground);background:var(--background);margin:0 auto;max-width:940px;padding:clamp(12px,3vw,32px)}
+h2{font-size:1.35em;margin:0}
+p{margin:.5em 0}
+header,footer,.text-muted{color:var(--muted-foreground)}
+header{letter-spacing:.08em;margin-bottom:5px}
+footer{font-size:13px;margin-top:20px;border-top:1px solid var(--border);padding-top:8px}
+.viz-controls{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,265px),1fr));gap:10px 18px}
+.form-label{display:flex;flex-direction:column;gap:4px;min-width:0;font-size:.92em}
+.form-select{font:inherit;font-size:15px;background:var(--background);color:inherit;border:1px solid var(--border);border-radius:8px;padding:8px;max-width:100%}
+.viz-row{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.text-small{font-size:.88em}
+.table{border-collapse:collapse;width:100%;font-size:clamp(12px,2.4vw,14px);text-align:left}
+.table th,.table td{padding:.42em .25em;border-bottom:1px solid var(--border)}
+.table th{font-weight:500}
+.text-end{text-align:right}
+.tabular-nums{font-variant-numeric:tabular-nums}
+.form-range{width:100%;margin:0;accent-color:var(--viz-series-3)}
+@media(pointer:coarse){.form-select,.form-range{font-size:16px;min-height:44px}}
+</style>
+</head>
+<body>
+<header>Multi-UAV　/　独立离线仿真</header>
+<div id="xyz-response">
+  <h2 id="xyz-title">末段位置误差与外环补偿</h2>
+  <div style="display:grid;gap:12px;margin-top:14px">
+    <div class="viz-controls">
+      <label class="form-label">偏差情形
+        <select class="form-select" id="xyz-case"></select>
+      </label>
+      <label class="form-label">延迟作用位置
+        <select class="form-select" id="xyz-path">
+          <option value="outer">仅外环位置反馈</option>
+          <option value="both">内、外环位置反馈</option>
+        </select>
+      </label>
+      <label class="form-label">内环响应 · 固有角频率
+        <select class="form-select" id="xyz-inertia">
+          <option value="2.5">慢 · 2.5 rad/s</option>
+          <option value="4" selected>中 · 4 rad/s</option>
+          <option value="6">快 · 6 rad/s</option>
+        </select>
+      </label>
+      <label class="form-label">定位延迟
+        <select class="form-select" id="xyz-delay">
+          <option value="0">0 ms</option>
+          <option value="50">50 ms</option>
+          <option value="100" selected>100 ms</option>
+          <option value="150">150 ms</option>
+          <option value="200">200 ms</option>
+        </select>
+      </label>
+    </div>
+    <div class="viz-row">
+      <label class="form-label">
+        <select class="form-select" id="xyz-view" aria-label="曲线量">
+          <option value="z">真实 Z 误差 (mm)</option>
+          <option value="feedback">反馈 Z 误差 (mm)</option>
+          <option value="trim">外环 Z 补偿 (mm)</option>
+          <option value="norm">真实三维误差 (mm)</option>
+          <option value="x">真实 X 误差 (mm)</option>
+          <option value="y">真实 Y 误差 (mm)</option>
+        </select>
+      </label>
+      <span class="text-small text-muted" id="xyz-band"></span>
+      <span class="text-small" id="xyz-change"></span>
+    </div>
+    <div>
+      <svg id="xyz-chart" role="img" width="100%" height="230" style="display:block;overflow:hidden"></svg>
+      <div class="text-small text-muted" style="text-align:center">参考到达末点后的时间 (s)</div>
+    </div>
+    <div>
+      <div id="xyz-legend" class="viz-row text-small tabular-nums"></div>
+      <input type="range" class="form-range" min="0" max="150" step="1" value="30" id="xyz-time" aria-label="读数时间">
+    </div>
+    <div aria-live="polite">
+      <table class="table table-sm tabular-nums" aria-label="各方案的真实位置指标与最终反馈">
+        <thead><tr id="xyz-head"><th>末段 15 s</th></tr></thead>
+        <tbody id="xyz-metrics"></tbody>
+      </table>
+    </div>
+    <div class="text-small text-muted">稳定容差为 XY ≤ 50 mm 且 |Z| ≤ 30 mm。达标后保持至末帧，至少观察 1 s。横线表示未发生或未稳定。</div>
+  </div>
+  <script type="application/json" id="xyz-data">@@SIMULATION@@</script>
+</div>
+<script>
+(async () => {
+  const root = document.getElementById("xyz-response")
+  const get = id => root.querySelector("#xyz-" + id)
+  let data = JSON.parse(get("data").textContent)
+  if (data.deflate) {
+    const bytes = Uint8Array.from(atob(data.deflate), ch => ch.charCodeAt(0))
+    const raw = new Blob([bytes]).stream().pipeThrough(new DecompressionStream("deflate"))
+    data = await new Response(raw).json()
+  }
+  const names = ["无外环", "立即", "减速后"]
+  const modes = ["base", "immediate", "slow"]
+  if (data.changes) {
+    names.push("自适应")
+    modes.push("adaptive")
+    get("title").textContent = "XYZ 末段误差与自适应补偿"
+  }
+  for (const name of names) {
+    const cell = document.createElement("th")
+    cell.textContent = name
+    cell.className = "text-end"
+    get("head").append(cell)
+  }
+  const colors = [1,2,3,4].map(i => "var(--viz-series-" + i + ")")
+  const patterns = ["8 4", "3 3", data.changes ? "12 3 2 3" : "none", "none"]
+  const fields = ["case","path","inertia","delay","view"]
+  const svg = get("chart")
+  const slider = get("time")
+  const fmt = (n,digits) => n == null ? "—" : (Math.abs(n)<.5*10**(-digits) ? 0 : n).toFixed(digits)
+  for (const [key,name] of Object.entries(data.cases)) get("case").add(new Option(name,key))
+  const defaults = Object.fromEntries(fields.map(k => [k,get(k).value]))
+  const selection = () => Object.fromEntries(fields.map(k => [k,get(k).value]))
+  const metricNames = [
+    ["settle_s","稳定进入容差 (s)",3],["settle_5mm_s","三维 ≤ 5 mm (s)",3],
+    ["below_mm","最大下偏 (mm)",1],["rebound_mm","向上回弹 (mm)",1],
+    ["final_norm_mm","末帧三维 (mm)",2],["final_z_mm","真实 Z (mm)",2],
+    ["measured_z_mm","反馈 Z (mm)",2],["tail_rms_mm","末 2 s RMS (mm)",2]
+  ]
+  const elem = (tag,attrs,parent=svg,txt) => {
+    const n = document.createElementNS("http://www.w3.org/2000/svg",tag)
+    for (const [k,v] of Object.entries(attrs)) n.setAttribute(k,v)
+    if (txt!==undefined) n.textContent = txt
+    parent.append(n)
+    return n
+  }
+  const sample = (row,kind,i) => {
+    const value = k => row[k][Math.min(i,row[k].length-1)]/10
+    return kind === "norm" ? Math.hypot(value("x"),value("y"),value("z")) : value(kind)
+  }
+  let cursor, startX, width, lines, x, y, labels
+  function showTime() {
+    const t = +slider.value
+    if (!cursor) return
+    cursor.setAttribute("transform","translate("+x(t)+",0)")
+    const time = (t/10).toFixed(1) + " s"
+    get("legend").firstChild.textContent = time
+    slider.setAttribute("aria-valuetext",time)
+    lines.forEach((line,i) => {
+      labels[i].textContent = names[i]+" "+fmt(line[t],1)
+      cursor.children[i+1].setAttribute("cy",y(line[t]))
+    })
+  }
+  function draw() {
+    const w = Math.floor(svg.getBoundingClientRect().width)
+    if (w<100) return
+    const choice = selection()
+    const group = data.runs[[choice.case,choice.path,choice.inertia,choice.delay].join("/")]
+    const rows = modes.map(mode => group[mode])
+    const change = data.changes?.[choice.case] || (choice.case==="release" ? [8,0] : null)
+    get("change").textContent = !change ? "" : change[1] ?
+      change[0]+"–"+(change[0]+change[1])+" s 偏差减弱" : change[0]+" s 偏差改变"
+    const view = choice.view
+    const hasBand = view==="z" || view==="feedback"
+    get("band").textContent = hasBand ? "阴影为 Z 容差 ±30 mm" : ""
+    get("metrics").replaceChildren()
+    const metrics = metricNames.slice()
+    if (data.changes) metrics.unshift(["first_trim_s","首次补偿 (s)",2])
+    if (data.changes && change) metrics.splice(3,0,
+      ["post_peak_mm","变化后超调 (mm)",1],["post_settle_s","重新稳定 (s)",3],
+      ["post_5mm_s","恢复至 5 mm (s)",3])
+    for (const [field,name,digits] of metrics) {
+      const row = get("metrics").insertRow()
+      const h = document.createElement("th")
+      h.scope = "row"
+      h.textContent = name
+      row.append(h)
+      for (const r of rows) {
+        const cell = row.insertCell()
+        cell.className = "text-end"
+        cell.textContent = fmt(r[field],w<430 ? Math.min(2,digits) : digits)
+      }
+    }
+    lines = rows.map(row => Array.from({length:151},(_,i) => sample(row,view,i)))
+    const flat = lines.flat()
+    const lo = Math.min(...flat,hasBand?-30:0), hi = Math.max(...flat,hasBand?30:0)
+    const span = Math.max(hi-lo,2)
+    const unit = 10**Math.floor(Math.log10(span/5))
+    const step = unit*[1,2,2.5,5,10].find(m => m*unit >= span/5)
+    const lower = Math.floor((lo-.04*span)/step)*step
+    const upper = Math.ceil((hi+.04*span)/step)*step
+    const top = 12, bottom = 202
+    startX = w<420 ? 37 : 46
+    width = w-startX-16
+    x = i => startX+width*i/150
+    y = v => bottom-(v-lower)/(upper-lower)*(bottom-top)
+    svg.replaceChildren()
+    svg.setAttribute("aria-label",data.cases[choice.case]+" · "+get("view").selectedOptions[0].textContent)
+    const ink = "var(--muted-foreground)"
+    const text = (px,py,txt,anchor) => elem("text",{x:px,y:py,fill:ink,"font-size":12,"text-anchor":anchor},svg,txt)
+    if (hasBand) elem("rect",{x:startX,y:y(30),width,height:y(-30)-y(30),fill:colors[2],opacity:.09})
+    for (let v=lower; v<=upper+1e-8; v+=step) {
+      elem("line",{x1:startX,x2:x(150),y1:y(v),y2:y(v),stroke:v===0?ink:"var(--border)","stroke-width":v===0?1.2:1})
+      text(startX-7,y(v)+4,String(+v.toFixed(2)),"end")
+    }
+    for (let i=0; i<=150; i+=(w<410?50:30)) text(x(i),222,i/10,"middle")
+    if (change) {
+      const times = change[1] ? [change[0],change[0]+change[1]] : [change[0]]
+      for (const t of times) elem("line",{x1:x(10*t),x2:x(10*t),y1:top,y2:bottom,stroke:ink,"stroke-dasharray":"4 3"})
+    }
+    const legend = get("legend")
+    legend.replaceChildren(document.createElement("span"))
+    labels = []
+    for (const i of (data.changes ? [0,2,1,3] : [2,0,1])) {
+      const points = lines[i].map((v,j) => x(j).toFixed(2)+","+y(v).toFixed(2)).join(" ")
+      elem("polyline",{points,fill:"none",stroke:colors[i],"stroke-width":i===modes.length-1?2.9:2.1,"stroke-dasharray":patterns[i],"stroke-linejoin":"round"})
+    }
+    cursor = elem("g",{})
+    elem("line",{x1:0,x2:0,y1:top,y2:bottom,stroke:ink,opacity:.65},cursor)
+    lines.forEach((_,i) => {
+      elem("circle",{cx:0,r:3.4,fill:colors[i]},cursor)
+      const item = document.createElement("span")
+      item.style.whiteSpace = "nowrap"
+      const key = elem("svg",{width:24,height:12,"aria-hidden":true},item)
+      elem("line",{x1:0,x2:21,y1:7,y2:7,stroke:colors[i],"stroke-width":2.6,"stroke-dasharray":patterns[i]},key)
+      labels[i] = document.createElement("span")
+      item.append(labels[i])
+      legend.append(item)
+    })
+    showTime()
+  }
+  function save() {
+    if (window.openai?.setWidgetState) {
+      window.openai.setWidgetState({modelContent:selection(),privateContent:{time:+slider.value}}).catch(()=>{})
+    }
+  }
+  function restore(state) {
+    for (const k of fields) {
+      const val = state?.modelContent?.[k]
+      get(k).value = Array.from(get(k).options).some(o=>o.value===val) ? val : defaults[k]
+    }
+    const t = state?.privateContent?.time
+    slider.value = Number.isInteger(t) && t>=0 && t<=150 ? t : 30
+    draw()
+  }
+  for (const k of fields) get(k).addEventListener("change",()=>{ draw(); save() })
+  slider.addEventListener("input",showTime)
+  slider.addEventListener("change",save)
+  svg.addEventListener("pointermove",event=>{
+    if (event.pointerType!=="mouse" || !width) return
+    slider.value = Math.round(150*(event.clientX-svg.getBoundingClientRect().left-startX)/width)
+    showTime()
+  })
+  restore(window.openai?.widgetState)
+  window.addEventListener("openai:set_globals",event=>{
+    if (event.detail?.globals && "widgetState" in event.detail.globals) restore(event.detail.globals.widgetState)
+  })
+  new ResizeObserver(draw).observe(svg)
+})().catch(() => {
+  const msg = document.getElementById("xyz-title")
+  msg.setAttribute("role","alert")
+  msg.textContent = "图表未能载入，请使用支持本地解压的新版浏览器。"
+})
+</script>
+<footer>
+  <p>图线每 100 ms 取样，横向和高度显示精度为 0.1 mm。表格按 5 ms 仿真数据计算。Z 轴向上，误差为位置减原目标。最大下偏包含持续偏差，回弹为低于目标后再超过目标的最大高度。</p>
+  <p>四组对照实验会按偏差改变的方向统计超调。从偏差开始改变算起，重新稳定时间为 0 表示之后始终在容差内。自适应组只用带延迟的反馈估计运动趋势，补偿速率与总量仍受 30 mm/s 和 100 mm 的三维限幅约束。</p>
+  <p>母机固定，20 Hz 参考，普通下降从 1.3 m 至 0.5 m。减速后方案要求末点之后的反馈连续 0.20 s 内速度不超过 0.05 m/s。三维 5 mm 仅作比较。结果来自无噪声二阶模型，不能作为实飞精度或软件到达判据。</p>
+</footer>
+</body>
+</html>

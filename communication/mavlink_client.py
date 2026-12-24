@@ -213,6 +213,28 @@ class MAVLinkClient:
 
         return True
 
+    def request_px4_offboard(self) -> bool:
+        """Send one addressed mode request. Only a subsequent heartbeat proves entry."""
+        if not self.is_open:
+            raise RuntimeError(f"{self.name}: socket is not open")
+        if not (1 <= self.target_system_id <= 255 and 1 <= self.target_component_id <= 255):
+            raise ValueError("Offboard requires a specific vehicle and component")
+        # PX4 COMMAND_LONG takes the custom main mode in param2, unshifted.
+        command = self.tx.command_long_encode(
+            self.target_system_id, self.target_component_id, mavlink.MAV_CMD_DO_SET_MODE, 0,
+            mavlink.MAV_MODE_FLAG_CUSTOM_MODE_ENABLED, 6, 0, 0, 0, 0, 0)
+        packet = command.pack(self.tx)
+        try:
+            if self.sock.send(packet) != len(packet):
+                self.stats["TX_ERROR"] += 1
+                return False
+        except OSError:
+            self.stats["TX_ERROR"] += 1
+            return False
+        self.tx.seq = (self.tx.seq + 1) % 256
+        self.stats["TX_OFFBOARD_REQUEST"] += 1
+        return True
+
     def send_local_position_target(
         self,
         x: float,
@@ -317,6 +339,31 @@ class MAVLinkClient:
 
         self.stats["TX_LOCAL_POSITION_TARGET"] += 1
 
+        return True
+
+    def send_unload_target(self, thrust: float) -> bool:
+        """Offboard body rates (zero FRD rad/s) and positive collective only."""
+        if not self.is_open:
+            raise RuntimeError(f"{self.name}: socket is not open")
+        # Stay within normal positive float32 values on the wire.
+        if type(thrust) not in (int, float) or not 2**-126 <= thrust <= 1.0:
+            raise ValueError("Invalid unload thrust")
+        message = self.tx.set_attitude_target_encode(
+            (time.monotonic_ns() // 1_000_000) & 0xFFFFFFFF,
+            self.target_system_id, self.target_component_id,
+            mavlink.ATTITUDE_TARGET_TYPEMASK_ATTITUDE_IGNORE,
+            (1., 0., 0., 0.), 0., 0., 0., float(thrust),
+        )
+        packet = message.pack(self.tx)
+        try:
+            if self.sock.send(packet) != len(packet):
+                self.stats["TX_ERROR"] += 1
+                return False
+        except OSError:
+            self.stats["TX_ERROR"] += 1
+            return False
+        self.tx.seq = (self.tx.seq + 1) % 256
+        self.stats["TX_UNLOAD_TARGET"] += 1
         return True
 
     def decode_datagram(

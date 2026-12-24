@@ -31,7 +31,8 @@ class AirborneEntryTests(unittest.TestCase):
     def sample(self, *, leader_speed=0, follower_speed=0, leader_pos=Vector3(0,0,.6),
                follower_pos=Vector3(-1,0,.5), leader_fb=None, follower_fb=None,
                leader_age_ns=10_000_000, follower_age_ns=0,
-               leader_safe=True, follower_safe=True, leader_frame="WORLD_FLU"):
+               leader_safe=True, follower_safe=True, leader_frame="WORLD_FLU",
+               handover=False):
         return self.gate.update(
             leader_state=state(self.now-leader_age_ns,pos=leader_pos,
                                vel=Vector3(leader_speed,0,0),frame=leader_frame),
@@ -41,7 +42,7 @@ class AirborneEntryTests(unittest.TestCase):
                                  vel=Vector3(follower_speed,0,0)),
             follower_feedback=feedback() if follower_fb is None else follower_fb,
             follower_safety=SimpleNamespace(ready=follower_safe),
-            now_ns=self.now)
+            now_ns=self.now, follower_handover=handover)
 
     def stable(self):
         for i in range(41):
@@ -147,6 +148,37 @@ class AirborneEntryTests(unittest.TestCase):
             self.assertFalse(self.sample(leader_age_ns=i*50_000_000))
         self.assertFalse(self.gate.leader_hover.stable)
         self.assertTrue(self.gate.follower_hover.stable)
+
+    def test_offboard_cannot_establish_dwell_or_replace_position_by_default(self):
+        switched = feedback(offboard=True, main_mode=6)
+        for i in range(45):
+            self.now += 50_000_000
+            self.assertFalse(self.sample(follower_fb=switched, handover=True))
+        self.assertFalse(self.gate.follower_hover.stable)
+        self.gate.leader_hover.reset()
+        self.stable()
+        self.now += 50_000_000
+        self.assertFalse(self.sample(follower_fb=switched))
+        self.assertIn("NOT_POSITION_MODE", self.gate.follower_hover.last_rejection)
+
+    def test_transition_rechecks_both_aircraft_with_the_original_hover_anchors(self):
+        for case in (
+            {}, dict(leader_speed=.151), dict(follower_speed=.151),
+            dict(follower_pos=Vector3(-1, .101, .5)), dict(leader_pos=Vector3(0, 0, .71)),
+            dict(follower_age_ns=101_000_000), dict(leader_age_ns=101_000_000),
+            dict(follower_safe=False), dict(leader_safe=False),
+            dict(follower_fb=feedback(offboard=True, main_mode=3)),
+            dict(follower_fb=feedback(offboard=True, main_mode=6, heartbeat_fresh=False)),
+            dict(leader_fb=feedback(offboard=True, main_mode=6)),
+        ):
+            with self.subTest(case=case):
+                self.gate.leader_hover.reset()
+                self.gate.follower_hover.reset()
+                self.stable()
+                self.now += 50_000_000
+                samples = dict(follower_fb=feedback(offboard=True, main_mode=6))
+                samples.update(case)
+                self.assertEqual(self.sample(handover=True, **samples), not case)
 
 
 if __name__ == "__main__":

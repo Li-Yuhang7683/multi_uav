@@ -1,83 +1,88 @@
-"""Local offline WebUI API. No MAVLink transport or real flight command route."""
+"""Local WebUI. Real flight routes require a separate, explicit process opt-in."""
 from contextlib import asynccontextmanager
 import os
 from pathlib import Path
 from fastapi import FastAPI, HTTPException
-from fastapi.responses import PlainTextResponse, Response
+from fastapi.responses import PlainTextResponse
 from fastapi.staticfiles import StaticFiles
-from web.mission_preview import MissionPreview
-from vision.target_stream import LatestVisionTarget
-from vision.yaw_alignment_preview import direction_hint
+from web.workbench_plans import PlanWorkspace, StaleEdit
+from web.workbench_profile import PROFILE_PATH, default_profile, validate_profile
 from vision.read_only_receiver import ReadOnlyVisionReceiver
-from vision.yaw_shadow import YawShadow
 
 
-def create_app(*, enable_vision=False, receiver_factory=ReadOnlyVisionReceiver):
-    workspace=MissionPreview()
-    monitor=LatestVisionTarget()
-    shadow=YawShadow(monitor,enabled=enable_vision)
+def create_app(*, receiver_factory=ReadOnlyVisionReceiver,
+               profile_path=PROFILE_PATH, flight_token=None, local_flight=False):
+    workbench=PlanWorkspace(profile_path)
 
     @asynccontextmanager
     async def lifespan(app):
-        receiver=receiver_factory(monitor) if enable_vision else None
         try:
-            if receiver is not None:
-                receiver.start()
-                shadow.start_worker()
             yield
         finally:
-            shadow.close()
-            if receiver is not None:
-                receiver.stop()
+            if flight is not None:
+                await flight.close()
 
-    app=FastAPI(title="Multi-UAV Offline Mission Console", lifespan=lifespan)
+    app=FastAPI(title="Multi-UAV Mission Console", lifespan=lifespan)
+    flight = None
+    if flight_token or local_flight:
+        if flight_token and local_flight:
+            raise ValueError("本机工作台和令牌接口不能同时启用")
+        from web.flight_api import install_flight_api
+        flight = install_flight_api(app, workbench, flight_token, local_ui=local_flight,
+                                    receiver_factory=receiver_factory)
+
+    @app.get("/api/flight-enabled")
+    async def flight_enabled():
+        return {"enabled": flight is not None, "busy": bool(flight and flight.busy),
+                "local_ui": local_flight}
 
     def handle(fn):
         try:
             return fn()
+        except StaleEdit as exc:
+            raise HTTPException(status_code=409, detail=str(exc),
+                                headers={"X-Workbench-Conflict": "stale"}) from exc
         except (ValueError, TypeError, OverflowError, KeyError) as exc:
             raise HTTPException(status_code=409,detail=str(exc)) from exc
 
-    @app.get("/api/state")
-    def state():
-        return {"mission":workspace.snapshot(),"vision":monitor.snapshot(),"yaw_shadow":shadow.snapshot()}
+    @app.get("/api/workbench")
+    async def plan_state():
+        state = workbench.snapshot()
+        if flight is not None:
+            state["flight_busy"] = flight.busy
+        return state
 
-    @app.put("/api/plan")
-    def configure(body: dict):
-        return handle(lambda: workspace.configure(body["revision"],body["plan"],body["limits"]))
+    @app.get("/api/workbench/plans")
+    async def plans():
+        return dict(base=workbench.edit_base(), plans=workbench.library.catalog())
 
-    @app.post("/api/rehearsal/{action}")
-    def action(action: str, body: dict):
-        return handle(lambda: workspace.action(body["revision"],action))
+    @app.get("/api/workbench/plans/{plan_id}/{version}")
+    async def plan_version(plan_id: str, version: int):
+        profile = handle(lambda: workbench.library.read_version(plan_id, version))
+        return dict(base=workbench.edit_base(), profile=profile)
 
-    @app.post("/api/next-waypoint")
-    def edit(body: dict):
-        return handle(lambda: workspace.edit(body["revision"],body["action"],
-                                             body["expected_stage"],body["point"]))
+    @app.post("/api/workbench/validate")
+    async def validate_import(body: dict):
+        # Parse only a profile object. The client cannot select a server path.
+        return handle(lambda: validate_profile(body))
 
-    @app.post("/api/visual-yaw/{action}")
-    def visual_yaw(action: str, body: dict):
-        return handle(lambda: workspace.visual_yaw_action(body["revision"],action,body))
+    @app.get("/api/workbench/defaults")
+    async def plan_defaults(visual_docking: bool = False):
+        try:
+            return default_profile(visual_docking=visual_docking)
+        except (ValueError, TypeError, KeyError, OverflowError, OSError) as exc:
+            raise HTTPException(status_code=409, detail="项目默认飞机配置不可用，当前方案未更改") from exc
 
-    @app.post("/api/visual-direction-review")
-    def direction_review(body: dict):
-        return handle(lambda: direction_hint(body["before"],body["after"]))
+    def plan_handler(action):
+        async def update_plan(body: dict):
+            if flight is not None and flight.busy:
+                raise HTTPException(409, "实机会话期间方案已锁定")
+            return handle(lambda: workbench.action(action, body))
+        return update_plan
 
-    @app.post("/api/yaw-shadow/{action}")
-    def yaw_shadow(action: str, body: dict):
-        if action=="start":
-            return handle(lambda: shadow.start(body["revision"],body["parameters"],
-                                               body["nominal_yaw_deg"],body["tag_id"]))
-        if action=="stop":
-            return handle(lambda: shadow.stop(body["revision"]))
-        raise HTTPException(status_code=404,detail="UNKNOWN_SHADOW_ACTION")
-
-    @app.get("/api/yaw-shadow.csv")
-    def yaw_shadow_csv():
-        content=handle(shadow.export_csv)
-        return Response(content,media_type="text/csv",
-                        headers={"Content-Disposition":"attachment; filename=yaw-shadow.csv",
-                                 "Cache-Control":"no-store"})
+    for action in PlanWorkspace.ACTIONS:
+        app.add_api_route(f"/api/workbench/{action}", plan_handler(action),
+                          methods=["POST"], name=f"plan_{action}")
 
     dist=Path(__file__).resolve().parent/"frontend"/"dist"
     if dist.is_dir():
@@ -85,8 +90,9 @@ def create_app(*, enable_vision=False, receiver_factory=ReadOnlyVisionReceiver):
     else:
         @app.get("/",response_class=PlainTextResponse)
         def instructions():
-            return "Offline API ready. Build web/frontend with npm install and npm run build."
+            return "WebUI API ready. Build web/frontend with npm install and npm run build."
     return app
 
 
-app=create_app(enable_vision=os.getenv("MULTI_UAV_VISION_READ_ONLY")=="1")
+app=create_app(flight_token=os.getenv("MULTI_UAV_FLIGHT_TOKEN"),
+               local_flight=os.getenv("MULTI_UAV_LOCAL_FLIGHT")=="1")

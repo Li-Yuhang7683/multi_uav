@@ -1,8 +1,9 @@
-"""Pure visual yaw calculation for offline rehearsal only.
+"""Shared visual yaw calculation for controllers and rehearsal.
 
-All angles are in degrees in the mission's WORLD_FLU relative convention.
-No position changes, transport or live flight authority. Receipt and tick
-timestamps must share a local monotonic clock, not the board's stamp_ns.
+The input is the board's signed aircraft-minus-arm error, in degrees.
+The sign converts that measurement to the WORLD_FLU convention. The
+negative feedback step then adjusts the nominal WORLD_FLU heading.
+PX4 conversion belongs to the sender. Timestamps are local monotonic ns.
 """
 from dataclasses import asdict, dataclass
 import math
@@ -39,9 +40,10 @@ class VisualYawParameters:
                   self.max_rate_deg_s, self.max_offset_deg, self.max_age_ms)
         if not all(number(v) >= 0 for v in fields):
             raise ValueError("Negative visual yaw parameter")
+        # Offset is an unwrapped accumulator. Only the resulting heading
+        # and the sensor's signed error are angles on the shortest arc.
         if (self.gain_per_s <= 0 or self.max_rate_deg_s <= 0
-                or not 0 < self.max_offset_deg < 180
-                or not 0 <= self.deadband_deg < 180 or self.max_age_ms <= 0):
+                or self.max_offset_deg <= 0 or self.max_age_ms <= 0):
             raise ValueError("Invalid visual yaw parameter")
 
 
@@ -55,8 +57,10 @@ class VisualYawPreview:
     def __init__(self, nominal_deg, params):
         self.nominal_deg = wrap_deg(nominal_deg)
         self.params = params
+        self.integration_gap_ms = params.max_age_ms
         self.offset_deg = 0.0
         self.raw_error_deg = None
+        self.signed_error_deg = None
         self.filtered_error_deg = None
         self.last_sample_ns = None
         self._last_update_ns = None
@@ -67,6 +71,7 @@ class VisualYawPreview:
         return dict(nominal_relative_yaw_deg=self.nominal_deg,
                     relative_target_yaw_deg=wrap_deg(self.nominal_deg + self.offset_deg),
                     offset_deg=self.offset_deg, raw_error_deg=self.raw_error_deg,
+                    signed_error_deg=self.signed_error_deg,
                     filtered_error_deg=self.filtered_error_deg,
                     saturated=abs(self.offset_deg) >= self.params.max_offset_deg,
                     reason=self.reason, parameters=asdict(self.params),
@@ -74,7 +79,8 @@ class VisualYawPreview:
 
     def pause(self, reason):
         """Freeze the accumulated correction and discard timing/filter state."""
-        self.raw_error_deg = self.filtered_error_deg = self._last_update_ns = None
+        self.raw_error_deg = self.signed_error_deg = self.filtered_error_deg = None
+        self._last_update_ns = None
         self.reason = reason
         return self.snapshot()
 
@@ -105,17 +111,19 @@ class VisualYawPreview:
             self.reason = "DUPLICATE_SAMPLE"
             return self.snapshot()
         self.raw_error_deg = error
-        signed = wrap_deg(self.params.sign * error)
+        # The board already accounts for the mounting angle. This is the
+        # only sensor-to-WORLD sign conversion, before the circular filter.
+        self.signed_error_deg = wrap_deg(self.params.sign * error)
         dt = None if self._last_update_ns is None else (now_ns - self._last_update_ns) / 1e9
         self._last_update_ns = now_ns
-        if dt is None or dt <= 0 or dt * 1000 > self.params.max_age_ms:
-            self.filtered_error_deg = signed
+        if dt is None or dt <= 0 or dt * 1000 > self.integration_gap_ms:
+            self.filtered_error_deg = self.signed_error_deg
             self.reason = "PRIMED_NO_INTEGRATION"
             return self.snapshot()
         tau = self.params.filter_tau_s
         alpha = 1.0 if tau == 0 else -math.expm1(-dt / tau)
         self.filtered_error_deg = wrap_deg(
-            self.filtered_error_deg + alpha * wrap_deg(signed - self.filtered_error_deg))
+            self.filtered_error_deg + alpha * wrap_deg(self.signed_error_deg - self.filtered_error_deg))
         p = self.params
         residual = self.filtered_error_deg
         effective = 0.0 if abs(residual) <= p.deadband_deg else residual
@@ -125,28 +133,3 @@ class VisualYawPreview:
         self.reason = "DEADBAND" if effective == 0 else (
             "OFFSET_LIMIT" if abs(self.offset_deg) >= p.max_offset_deg else "UPDATING")
         return self.snapshot()
-
-
-def direction_hint(before, after):
-    """Advisory comparison of manually recorded, disarmed snapshots only.
-
-    Does not attest calibration, choose a flight setting or enable a controller.
-    """
-    keys = ("world_deg", "px4_deg", "visual_error_deg")
-    delta = {k: wrap_deg(number(after[k]) - number(before[k])) for k in keys}
-    w, p, v = (delta[k] for k in keys)
-    # Reject small/ambiguous motions and large magnitude discrepancies.
-    tolerance = max(2.0, 0.25 * abs(w))
-    if not 2.0 <= abs(w) <= 170.0:
-        reason="WORLD_ROTATION_OUTSIDE_2_TO_170_DEG"
-    elif abs(p)>170 or abs(v)>170:
-        reason="AMBIGUOUS_NEAR_180_DEG"
-    elif w*p >= 0:
-        reason="WORLD_PX4_SIGN_MISMATCH"
-    elif abs(v)<2 or abs(abs(p)-abs(w))>tolerance or abs(abs(v)-abs(w))>tolerance:
-        reason="ANGLE_MAGNITUDES_MISMATCH"
-    else:
-        reason="MANUAL_DIRECTION_HINT"
-    return dict(deltas_deg=delta, suggested_sign=(1 if w*v > 0 else -1) if reason=="MANUAL_DIRECTION_HINT" else None,
-                reason=reason,
-                flight_commands_enabled=False)

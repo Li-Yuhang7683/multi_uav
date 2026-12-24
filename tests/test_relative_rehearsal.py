@@ -575,6 +575,20 @@ class MixedReferenceRehearsalTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             session.confirm("P2")
 
+    def test_arrival_review_limit_is_symmetric_at_nonzero_coordinates(self):
+        session = self.session_at_p1()
+        original = session.review
+        for sign in (-1, 1):
+            for extra in (0, 1e-9):
+                follower = replace(self.entry,
+                    position_m=Vector3(12+sign*(.03+extra), 23+sign*.04, 34+sign*.03),
+                    yaw_rad=math.radians(110+sign*5))
+                result = self.inspect_pose_error(session, self.leader, follower,
+                    horizontal_tolerance_m=.05, vertical_tolerance_m=.03,
+                    yaw_tolerance_rad=math.radians(5))
+                self.assertIs(result.within_tolerance, extra == 0)
+                self.assertIs(session.review, original)
+
     def test_arrival_review_rechecks_hold_and_only_manual_advances(self):
         session = self.session_at_p1()
         follower = replace(self.entry,position_m=Vector3(33,38,54),yaw_rad=math.radians(20))

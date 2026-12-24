@@ -1,4 +1,5 @@
 """Synthetic first-flight state-machine tests. No real network/sender."""
+import json
 import math
 import unittest
 from dataclasses import replace
@@ -7,7 +8,8 @@ from safety.target_guard import FlightBounds, TargetGuard
 from state.coordinate_transform import CoordinateTransform
 from state.vehicle_state import Vector3
 from state.yaw_state import local_to_world_yaw
-from vision.target_stream import VisionObservation, VisionTarget
+from vision.frame_timing import FrameTiming
+from vision.target_stream import LatestVisionTarget, VisionObservation, VisionTarget
 from vision.yaw_alignment_preview import VisualYawParameters
 
 DT=50_000_000
@@ -32,8 +34,9 @@ class HoverTests(unittest.TestCase):
 
     def obs(self,i,error=1,valid=True,tag_id=0,continuity=1,receipt=None):
         sample=VisionTarget(i,i+100,tag_id,(0,0,200),0,error,error,False) if valid else None
-        return VisionObservation(i*DT,True,sample,i*DT if receipt is None else receipt,
-                                 continuity,"" if valid else "INVALID_TARGET")
+        received=i*DT if receipt is None else receipt
+        return VisionObservation(i*DT,True,sample,received,continuity,"" if valid else "INVALID_TARGET",
+                                 timing=FrameTiming.simulated(received) if valid else None)
 
     def prestream(self):
         self.session.start(self.sample(0),self.obs(0),authorized=True)
@@ -51,6 +54,43 @@ class HoverTests(unittest.TestCase):
         self.assertEqual(self.session.anchor,self.p)
         self.assertAlmostEqual(math.degrees(self.session.yaw_world_rad),91)
         self.assertEqual(self.sent[-1][0],self.transform.world_to_local_position(self.p))
+
+    def test_unknown_and_old_capture_timestamps_are_rejected_during_entry_and_control(self):
+        for timing in (None, FrameTiming.simulated(1)):
+            with self.assertRaises(RuntimeError):
+                self.session.start(self.sample(6), replace(self.obs(6), timing=timing), authorized=True)
+        self.prestream()
+        entry = 32*DT
+        for i in (32, 33):
+            self.session.update(self.sample(i, 6), replace(self.obs(i), timing=FrameTiming.simulated(entry-1)))
+            self.assertIsNone(self.session.preview.last_sample_ns)
+        self.session.update(self.sample(34, 6), self.obs(34))
+        self.assertEqual(self.session.preview.reason, "PRIMED_NO_INTEGRATION")
+        self.assertEqual(self.session.preview.offset_deg, 0.)
+        self.session.update(self.sample(35, 6), replace(self.obs(35), timing=FrameTiming.simulated(30*DT)))
+        self.assertEqual(self.session.reason, "VISION_LOST_TAKEOVER")
+        self.assertEqual(self.session.preview.offset_deg, 0.)
+
+    def test_original_stream_through_handover_and_loss(self):
+        feed=LatestVisionTarget()
+        feed.begin_connection()
+        for i in range(37):
+            s=self.sample(i, 3 if i<32 else 6)
+            data=dict(vars(self.obs(i).sample), valid=True, stamp_ns=10**15+s.now_ns)
+            feed.accept(json.dumps(data if i!=34 else {"valid":False}), receipt_ns=s.now_ns)
+            o=feed.observation(now_ns=s.now_ns)
+            if i==0:
+                self.session.start(s,o,authorized=True)
+            self.session.update(s,o)
+            if i==32:
+                self.assertEqual(self.session.phase,"VISUAL_YAW")
+                self.assertEqual(self.session.preview.offset_deg,0)
+            if i==33:
+                self.assertGreater(self.session.preview.offset_deg,0)
+                held=self.sent[-1]
+            if i>=34:
+                self.assertEqual(self.session.phase,"TAKEOVER_HOLD")
+                self.assertEqual(self.sent[-1],held)
 
     def test_anchor_once_absolute_yaw_sign(self):
         self.prestream()
@@ -116,6 +156,25 @@ class HoverTests(unittest.TestCase):
         self.session.update(self.sample(33,6,self.p),self.obs(33,continuity=2))
         self.assertEqual(self.session.reason,"VISION_LOST_TAKEOVER")
         self.assertEqual(self.sent[-1],last)
+
+    def test_nonconverging_limit_latches_until_manual_exit(self):
+        self.prestream()
+        self.enter()
+        for i in range(33, 112):
+            self.assertTrue(self.session.update(self.sample(i, 6, self.p), self.obs(i, 12)))
+        self.assertEqual(self.session.phase, "VISUAL_YAW")
+        held = self.sent[-1]
+        for i in range(112, 120):
+            self.assertTrue(self.session.update(self.sample(i, 6, self.p),
+                                                self.obs(i, 12 if i == 112 else -12)))
+            self.assertEqual(self.session.reason, "YAW_SATURATION_TAKEOVER")
+            self.assertEqual(self.session.phase, "TAKEOVER_HOLD")
+            self.assertEqual(self.session.hold_since_ns, 112*DT)
+            self.assertEqual(self.sent[-1], held)
+        self.assertEqual(self.session.preview.offset_deg, 15)
+        self.assertAlmostEqual(math.degrees(self.session.yaw_world_rad), 106)
+        self.assertFalse(self.session.update(self.sample(120), self.obs(120)))
+        self.assertEqual(self.session.reason, "MODE_EXIT")
 
     def test_pre_switch_loss_stops(self):
         self.prestream()

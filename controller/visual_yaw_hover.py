@@ -10,9 +10,9 @@ from dataclasses import dataclass
 import math
 from controller.offboard_state_machine import OffboardInputs, OffboardPhase, OffboardStateMachine
 from controller.setpoint_streamer import SetpointStreamer
+from controller.visual_yaw_limit import MonitoredVisualYaw
 from state.vehicle_state import Vector3
 from state.yaw_state import world_to_local_yaw, yaw_error
-from vision.yaw_alignment_preview import VisualYawPreview
 
 ENTRY_DISPLACEMENT_M=0.10
 ENTRY_YAW_ERROR_RAD=math.radians(10)
@@ -69,11 +69,7 @@ class VisualYawHoverSession:
                 and self.guard.check_target(s.position).accepted)
 
     def _vision_valid(self,obs,s):
-        target=obs.sample
-        return (obs.connected and target is not None and target.tag_id==self.tag_id
-                and obs.receipt_ns is not None
-                and 0<=s.now_ns-obs.receipt_ns<=self.params.max_age_ms*1e6
-                and -180<target.yaw_error_deg<180)
+        return not obs.yaw_rejection(s.now_ns, self.params.max_age_ms, self.tag_id)
 
     def stop(self,reason,now_ns):
         self.reason=reason
@@ -136,7 +132,7 @@ class VisualYawHoverSession:
             self.entered_ns=s.now_ns
             # The shared pure calculator offsets a nominal angle; here the
             # angle is absolute WORLD_FLU, not the dual-aircraft relative yaw.
-            self.preview=VisualYawPreview(math.degrees(s.yaw_world_rad),self.params)
+            self.preview=MonitoredVisualYaw(math.degrees(s.yaw_world_rad),self.params)
         if self.entered_ns is not None:
             if not self._vision_valid(obs,s) or obs.continuity!=self.continuity:
                 self._latch_hold(s,"VISION_LOST_TAKEOVER")
@@ -151,12 +147,11 @@ class VisualYawHoverSession:
         candidate=self.yaw_world_rad
         if (self.preview is not None and self.hold_since_ns is None
                 and s.now_ns>=self.streamer.next_send_ns
-                and obs.receipt_ns>=self.entered_ns):
+                and not obs.rejection(s.now_ns, self.params.max_age_ms, not_before_ns=self.entered_ns)):
             result=self.preview.update(valid=True,error_deg=obs.sample.yaw_error_deg,
                                        receipt_ns=obs.receipt_ns,now_ns=s.now_ns)
-            if result["reason"] not in ("PRIMED_NO_INTEGRATION","UPDATING",
-                                        "DEADBAND","OFFSET_LIMIT","DUPLICATE_SAMPLE"):
-                self._latch_hold(s,"VISION_CALCULATION_INVALID_TAKEOVER")
+            if self.preview.takeover_reason:
+                self._latch_hold(s,self.preview.takeover_reason)
             else:
                 candidate=math.radians(result["relative_target_yaw_deg"])
         local=self.transform.world_to_local_position(self.anchor)

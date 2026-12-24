@@ -1,5 +1,6 @@
 """Synthetic absolute navigation -> measured arrival -> vision, zero UDP."""
 from dataclasses import replace
+import json
 import math
 import unittest
 from types import SimpleNamespace
@@ -17,7 +18,8 @@ from state.vehicle_state import (Vector3, VehicleState, DataTimestamp,
     LocalKinematicState, WorldKinematicState, FlightState, EstimatorState,
     ResetState, AttitudeState, EulerAngles)
 from state.yaw_state import local_to_world_yaw, world_to_local_yaw, yaw_error
-from vision.target_stream import VisionObservation, VisionTarget
+from vision.frame_timing import FrameTiming
+from vision.target_stream import LatestVisionTarget, VisionObservation, VisionTarget
 from vision.yaw_alignment_preview import VisualYawParameters
 
 DT = 50_000_000
@@ -34,8 +36,9 @@ YAW = world_to_local_yaw(TRANSFORM,NOMINAL)
 
 def obs(now, error=2, valid=True, continuity=1, receipt=None, tag=0):
     s = VisionTarget(now,now,tag,(0,0,200),0,error,error,False) if valid else None
-    return VisionObservation(now,True,s,now if receipt is None else receipt,
-                             continuity,"" if valid else "INVALID_TARGET")
+    received=now if receipt is None else receipt
+    return VisionObservation(now,True,s,received,continuity,"" if valid else "INVALID_TARGET",
+                             timing=FrameTiming.simulated(received) if valid else None)
 
 
 def sample(now, *, mode=6, ready=True):
@@ -58,6 +61,49 @@ class AtTargetTests(unittest.TestCase):
 
     def begin(self):
         return VisualYawAtTarget(self.nav,DT,PARAMS,tag_id=0,control_duration_s=2)
+
+    def test_original_protocol_waits_for_post_arrival_then_latches_on_reconnect(self):
+        s = self.begin()
+        feed = LatestVisionTarget()
+        feed.begin_connection()
+        def receive(now):
+            data = dict(vars(obs(now).sample), valid=True, stamp_ns=10**16+now)
+            feed.accept(json.dumps(data), receipt_ns=now)
+        receive(DT-1)
+        s.update(sample(DT), feed.observation(now_ns=DT))
+        self.assertEqual(s.phase, "WAIT_VISUAL_TARGET")
+        for i in (2, 3):
+            receive(i*DT)
+            s.update(sample(i*DT), feed.observation(now_ns=i*DT))
+            self.assertEqual(s.phase, "VISUAL_YAW")
+        self.assertGreater(s.preview.offset_deg, 0)
+        held = self.packets[-1]
+        feed.end_connection()
+        feed.begin_connection()
+        for i in (4, 5):
+            receive(i*DT)
+            s.update(sample(i*DT), feed.observation(now_ns=i*DT))
+            self.assertEqual(s.phase, "TAKEOVER_HOLD")
+            self.assertEqual(self.packets[-1], held)
+        self.assertEqual(s.reason, "VISION_LOST_TAKEOVER")
+
+    def test_late_receipt_cannot_bypass_capture_gate_or_active_timeout(self):
+        session = self.begin()
+        session.update(sample(DT), replace(obs(DT), timing=None))
+        session.update(sample(2*DT), replace(obs(2*DT), timing=FrameTiming.simulated(DT-1)))
+        self.assertEqual(session.phase, "WAIT_VISUAL_TARGET")
+        self.assertEqual(session.preview.offset_deg, 0.)
+        for tick in range(3, 10):
+            session.update(sample(tick*DT), obs(tick*DT))
+        self.assertEqual(session.phase, "VISUAL_YAW")
+        frozen = session.preview.offset_deg
+        self.assertNotEqual(frozen, 0.)
+        old = replace(obs(10*DT), timing=FrameTiming.simulated(6*DT-1))
+        session.update(sample(10*DT), old)
+        self.assertEqual(session.reason, "VISION_LOST_TAKEOVER")
+        session.update(sample(11*DT), obs(11*DT))
+        self.assertEqual(session.phase, "TAKEOVER_HOLD")
+        self.assertEqual(session.preview.offset_deg, frozen)
 
     def test_requires_measured_arrival_and_final_setpoint(self):
         self.nav.completed=False
@@ -131,6 +177,25 @@ class AtTargetTests(unittest.TestCase):
             s.update(sample(i*DT),obs(i*DT,error=-20))
         self.assertEqual(s.reason,"TAKEOVER_TIMEOUT")
         self.assertEqual(self.packets[-1],held)
+
+    def test_saturation_keeps_absolute_anchor_and_last_sent_heading(self):
+        session = VisualYawAtTarget(self.nav, DT, PARAMS, tag_id=0, control_duration_s=15)
+        for i in range(1, 81):
+            self.assertTrue(session.update(sample(i*DT), obs(i*DT, error=-30)))
+        self.assertEqual(session.phase, "VISUAL_YAW")
+        self.assertEqual(session.preview.limit.elapsed_ns, 950_000_000)
+        held = self.packets[-1]
+        self.assertEqual(held[0], LOCAL)
+        self.assertAlmostEqual(math.degrees(held[1]), 37-162+15)
+        for i in range(81, 90):
+            self.assertTrue(session.update(sample(i*DT), obs(i*DT, error=-30 if i == 81 else 2)))
+            self.assertEqual(session.phase, "TAKEOVER_HOLD")
+            self.assertEqual(session.reason, "YAW_SATURATION_TAKEOVER")
+            self.assertEqual(self.packets[-1], held)
+        count = len(self.packets)
+        self.assertFalse(session.update(sample(90*DT, mode=3), obs(90*DT)))
+        self.assertEqual(session.reason, "MODE_EXIT")
+        self.assertEqual(len(self.packets), count)
 
 
 class IntegratedNavigation(unittest.TestCase):

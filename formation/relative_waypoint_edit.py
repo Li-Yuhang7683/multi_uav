@@ -61,5 +61,4 @@ def edit_next_waypoint(plan, sequence, revision, request, *, within):
         points = plan.waypoints[:index] + (request.point,) + plan.waypoints[index+1:]
     else:
         points = plan.waypoints[:index] + (request.point,) + plan.waypoints[index:]
-    return (replace(plan, waypoints=points),
-            MixedSequenceReview(len(points), sequence.active_index, MixedReviewStatus.HOLDING))
+    return replace(plan, waypoints=points), sequence.with_waypoint_count(len(points))

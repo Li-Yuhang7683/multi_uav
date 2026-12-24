@@ -1,12 +1,13 @@
 """CLI lock and ground recovery rehearsal. No real transport."""
 import contextlib
+import json
 from io import StringIO
 from types import SimpleNamespace
 import unittest
 from scripts.run_uav_visual_yaw import main,parse_args,parameters,ground_recovery
 from controller.visual_yaw_hover import HoverSample
 from state.vehicle_state import Vector3
-from vision.target_stream import VisionObservation,VisionTarget
+from vision.target_stream import LatestVisionTarget
 
 
 class EntryTests(unittest.TestCase):
@@ -20,10 +21,14 @@ class EntryTests(unittest.TestCase):
             parameters(parse_args(["--check-ground","--tag-id","-1"]))
 
     def test_ground_recovery_no_position_sender(self):
+        feed=LatestVisionTarget()
+        feed.begin_connection()
         def poll(i):
-            target=VisionTarget(i,i,0,(0,0,200),0,1,1,False) if i!=2 else None
             now=i*50_000_000
-            o=VisionObservation(now,True,target,now,1 if i<2 else 2,"" if target else "INVALID_TARGET")
+            data=dict(valid=True,frame_id=i,stamp_ns=10**14+now,tag_id=0,tag_xyz_mm=[0,0,200],
+                      arm_yaw_deg=0,aircraft_yaw_deg=1,yaw_error_deg=1,yaw_ok=False)
+            feed.accept(json.dumps(data if i!=2 else {"valid":False}),receipt_ns=now)
+            o=feed.observation(now_ns=now)
             s=HoverSample(now,Vector3(0,0,0),0,3,False,False,True)
             fb=SimpleNamespace(armed=False,airborne=False,offboard=False,
                               heartbeat_fresh=True,landed_state_fresh=True)
@@ -33,6 +38,7 @@ class EntryTests(unittest.TestCase):
         with contextlib.redirect_stdout(StringIO()) as out:
             ground_recovery(lambda:next(samples),client,parameters(parse_args(["--check-ground"])),0)
         self.assertIn("Fresh recovery primed without catch-up",out.getvalue())
+        self.assertIn("timing: RECEIPT",out.getvalue())
         self.assertIn("position targets sent: 0",out.getvalue())
 
 

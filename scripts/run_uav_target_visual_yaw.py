@@ -31,7 +31,7 @@ def after_arrival(nav, state, feedback, now_ns, poll_once, vision, args, params,
         while not session.ended:
             state, fb, _ = poll_once()
             obs = vision.observation()
-            now = obs.now_ns
+            now = time.monotonic_ns()
             # Preserve pilot mode-exit priority even if yaw telemetry has stopped.
             if fb.heartbeat_fresh and fb.offboard is False:
                 session.stop("MODE_EXIT")
@@ -54,10 +54,13 @@ def after_arrival(nav, state, feedback, now_ns, poll_once, vision, args, params,
                                  yaw.world_yaw_deg, yaw.local_yaw_deg,
                                  math.degrees(session.yaw_world_rad),
                                  None if obs.sample is None else obs.sample.yaw_error_deg,
-                                 obs.age_ms, session.preview.offset_deg, session.streamer.sent_count])
+                                 obs.age_at_ms(sample.now_ns), session.preview.offset_deg, session.streamer.sent_count,
+                                 obs.timing_mode, obs.rx_age_at_ms(sample.now_ns), obs.backlog_ms])
             if now >= next_report:
                 print("Yaw actual:", round(yaw.world_yaw_deg,2),
                       "Yaw target:", round(math.degrees(session.yaw_world_rad),2),
+                      "Vision timing:", obs.rejection(now, params.max_age_ms,
+                                                       not_before_ns=session.arrival_ns) or "OK",
                       "Vision error:", None if obs.sample is None else round(obs.sample.yaw_error_deg,2),
                       "TX:", session.streamer.sent_count, flush=True)
                 stream.flush()
@@ -97,7 +100,8 @@ def main(argv=None):
         writer = csv.writer(stream)
         writer.writerow(["elapsed_s","phase","reason","actual_x","actual_y","actual_z",
                          "hold_x","hold_y","hold_z","actual_world_yaw_deg","actual_px4_yaw_deg",
-                         "command_world_yaw_deg","vision_error_deg","vision_age_ms","offset_deg","tx_count"])
+                         "command_world_yaw_deg","vision_error_deg","vision_age_ms","offset_deg","tx_count",
+                         "vision_timing_mode","vision_rx_age_ms","vision_backlog_ms"])
         stream.flush()
         try:
             receiver.start()

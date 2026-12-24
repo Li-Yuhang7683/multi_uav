@@ -42,6 +42,10 @@ class WorldStateManager:
         self.transforms = {}
 
         self.active_resets = {}
+        # Strict invalidation is the default, including ground review. Only
+        # an authorized relative flight with an open archive opts in.
+        self.reset_review = None
+        self.reset_timeout_ms = 3000.0
 
         self.stats = Counter()
 
@@ -104,6 +108,8 @@ class WorldStateManager:
         self,
         name: str,
         now_ns: int | None = None,
+        *,
+        position_timeout_ms: float = 3000.0,
     ):
 
         """
@@ -132,7 +138,7 @@ class WorldStateManager:
             )
 
         if not state.position_fresh(
-            now_ns=now_ns
+            timeout_ms=position_timeout_ms, now_ns=now_ns
         ):
 
             raise RuntimeError(
@@ -148,7 +154,7 @@ class WorldStateManager:
             )
 
         if not state.reset.timestamp.is_fresh(
-            3000.0, now_ns
+            self.reset_timeout_ms, now_ns
         ):
 
             raise RuntimeError(
@@ -201,7 +207,15 @@ class WorldStateManager:
             "BACKWARD_TIMESTAMP"
         ]
 
-        accepted = self.state_manager.update(received)
+        review = None
+        if (self.reset_review is not None and self.is_active(name)
+                and received.message.get_type() == "ODOMETRY"
+                and self.active_resets[name] == self.get_state(name).reset.odometry_reset_counter):
+            review = self.reset_review
+        if review is None:
+            accepted = self.state_manager.update(received)
+        else:
+            accepted = self.state_manager.update(received, reset_review=review)
 
         if name not in self.state_manager.states:
 
@@ -213,10 +227,13 @@ class WorldStateManager:
             > before_reset
         ):
 
-            self.invalidate(
-                name,
-                "ESTIMATOR_RESET",
-            )
+            if accepted and review is not None and review.latest[name].continued:
+                # Carry the original calibration across this counter change
+                # only. A later packet cannot re-activate an invalid transform.
+                self.active_resets[name] = review.latest[name].counter_after
+                self.stats["RESET_CONTINUED"] += 1
+            else:
+                self.invalidate(name, "ESTIMATOR_RESET")
 
             return accepted
 
@@ -275,7 +292,7 @@ class WorldStateManager:
             return False
 
         if not state.reset.timestamp.is_fresh(
-            3000.0, now_ns
+            self.reset_timeout_ms, now_ns
         ):
 
             self.invalidate(

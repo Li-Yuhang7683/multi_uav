@@ -147,9 +147,45 @@ class TerminalTests(unittest.TestCase):
         self.console.report(self.nav, self.follower, now_ns=20_000_000)
         self.assertIsNone(self.send(b"\r"))
 
+    def test_unstable_hover_withdraws_switch_prompt_before_refresh_deadline(self):
+        self.nav.fsm.phase.value = "WAIT_OFFBOARD"
+        self.nav.entry = None
+        self.nav.within = False
+        for i, ready in enumerate((True, False, True)):
+            self.nav.hover_ready = ready
+            self.console.report(self.nav, self.follower, now_ns=i*5_000_000)
+            self.assertTrue(select.select([self.master], [], [], 1)[0])
+            panel = os.read(self.master, 4096)
+            self.assertEqual(b"manually switch follower to Offboard" in panel, ready)
+            self.assertEqual(b"Stay in Position" in panel, not ready)
+            self.assertIsNone(self.send(b"n\r"))
+
     def test_small_terminal_cannot_arm_but_can_stop(self):
         fcntl.ioctl(self.slave, termios.TIOCSWINSZ, struct.pack("HHHH", 3, 30, 0, 0))
         self.console.report(self.nav, self.follower, now_ns=0)
+        self.assertIsNone(self.send(b"n\r"))
+        self.assertIs(self.send(b"q"), OperatorCommand.STOP)
+
+    def test_takeover_immediately_replaces_advance_prompt_and_allows_stop(self):
+        self.console.report(self.nav, self.follower, now_ns=0)
+        self.assertTrue(select.select([self.master], [], [], 1)[0])
+        self.assertIn(b"READY FOR ASCEND", os.read(self.master, 4096))
+        self.assertIsNone(self.send(b"n"))
+        self.nav.takeover_pose = SimpleNamespace(yaw_rad=0.)
+        self.nav.takeover_remaining_s = 10.
+        self.nav.within = False
+        self.nav.sequence.next_stage = None
+        self.nav.visual = SimpleNamespace(phase="TAKEOVER_HOLD", reason="VISION_LOST_TAKEOVER",
+                                           takeover_required=True, error_deg=8, offset_deg=1)
+        self.console.report(self.nav, self.follower, now_ns=5_000_000)
+        self.assertTrue(select.select([self.master], [], [], 1)[0])
+        panel = os.read(self.master, 4096)
+        self.assertIn(b"WORLD_FLU hold: +1.000 +2.000 +3.000 m", panel)
+        self.assertIn(b"Hold left: 10.00 s", panel)
+        self.assertIn(b"RC: switch follower to Position now", panel)
+        self.assertNotIn(b"NEXT", panel)
+        self.assertNotIn(b"Vision error: +8", panel)
+        self.assertIsNone(self.send(b"\r"))
         self.assertIsNone(self.send(b"n\r"))
         self.assertIs(self.send(b"q"), OperatorCommand.STOP)
 

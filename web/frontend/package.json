@@ -1,11 +1,12 @@
 {
-  "name": "multi-uav-offline-console",
+  "name": "multi-uav-flight-console",
   "version": "0.1.0",
   "private": true,
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "build": "vite build"
+    "build": "vite build",
+    "test:plans": "node tests/planEdits.test.mjs && node tests/flightPanels.test.mjs"
   },
   "dependencies": {
     "vue": "3.5.13"

@@ -1,4 +1,4 @@
-"""Read-only airborne review integration with a fake clock and transport."""
+"""Ground and airborne checks with a fake clock and no open transport."""
 from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import replace
 from io import StringIO
@@ -23,11 +23,11 @@ class AirborneHoverCheckTests(unittest.TestCase):
         self.guard=RelativeCoordinateValidator()
         self.clock=SimpleNamespace(now=1_000_000_000,polls=0)
         self.fb=FlightFeedback(True,True,False,3,0,"POSCTL",True,True)
-        self.fleet=SimpleNamespace(vehicle_names=("body_4","body_5"),
+        # Use the real statistics serialization without opening any sockets.
+        self.counters = runner.FleetManager()
+        self.fleet=SimpleNamespace(vehicle_names=self.counters.vehicle_names,
                                    open=Mock(),close=Mock(),poll=self.poll,
-                                   get_statistics=Mock(return_value={
-                                       "body_4":{"TX_LOCAL_POSITION_TARGET":0},
-                                       "body_5":{"TX_LOCAL_POSITION_TARGET":0}}))
+                                   get_statistics=self.counters.get_statistics)
         self.world=SimpleNamespace(update_many=Mock())
         self.output=StringIO()
         self.invalid_mode=False
@@ -100,11 +100,53 @@ class AirborneHoverCheckTests(unittest.TestCase):
         self.assertNotIn("[PASS] Dual Position hover",self.output.getvalue())
 
     def test_nonzero_position_counter_cannot_report_pass(self):
-        self.fleet.get_statistics.return_value["body_4"]["TX_LOCAL_POSITION_TARGET"]=1
+        self.counters.get_client("body_4").stats["TX_LOCAL_POSITION_TARGET"]=1
         with self.assertRaisesRegex(RuntimeError,"Unexpected position transmission"):
             self.run_check()
         self.fleet.close.assert_called_once()
+        self.assertIn("Position targets sent: {'body_4': 1, 'body_5': 0}",self.output.getvalue())
         self.assertNotIn("[PASS] Dual Position hover",self.output.getvalue())
+
+    def run_ground(self):
+        fb = replace(self.fb, armed=False, airborne=False)
+        pair = ((self.leader, None, fb, None), (self.follower, None, fb, None))
+        with redirect_stdout(self.output), patch.object(runner, "prepare_pair", return_value=pair):
+            runner.check_ground(self.fleet, self.world, self.plan, self.guard, 200)
+
+    def test_ground_no_position_key_means_zero(self):
+        self.counters.get_client("body_4").stats["TX_HEARTBEAT"] = 5
+        self.run_ground()
+        self.assertIn("Position targets sent: {'body_4': 0, 'body_5': 0}", self.output.getvalue())
+        self.assertIn("[PASS] Actual ground poses", self.output.getvalue())
+        self.fleet.close.assert_called_once()
+
+    def test_ground_rejects_leader_position_transmission(self):
+        self.counters.get_client("body_5").stats["TX_LOCAL_POSITION_TARGET"] = 3
+        with self.assertRaisesRegex(RuntimeError, "Unexpected position transmission"):
+            self.run_ground()
+        self.assertIn("Position targets sent: {'body_4': 0, 'body_5': 3}", self.output.getvalue())
+        self.assertNotIn("[PASS]", self.output.getvalue())
+        self.fleet.close.assert_called_once()
+
+    def test_ground_missing_message_counts_cannot_report_zero(self):
+        stats = self.fleet.get_statistics()
+        del stats["body_4"]["message_counts"]
+        self.fleet.get_statistics = Mock(return_value=stats)
+        with self.assertRaisesRegex(RuntimeError, "body_4"):
+            self.run_ground()
+        self.assertNotIn("Position targets sent:", self.output.getvalue())
+        self.assertNotIn("[PASS]", self.output.getvalue())
+        self.fleet.close.assert_called_once()
+
+    def test_invalid_position_statistics_rejected(self):
+        for messages in (None, [], *({"TX_LOCAL_POSITION_TARGET": v}
+                                     for v in (False, -1, None, "0"))):
+            with self.subTest(messages=messages):
+                stats = self.counters.get_statistics()
+                stats["body_5"]["message_counts"] = messages
+                self.fleet.get_statistics = Mock(return_value=stats)
+                with self.assertRaisesRegex(RuntimeError, "body_5"):
+                    runner.position_target_counts(self.fleet)
 
     def test_cli_read_only_dispatch_and_execution_lock(self):
         args=["--leader","body_5","--follower","body_4",

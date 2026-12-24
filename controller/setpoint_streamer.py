@@ -124,6 +124,13 @@ class SetpointStreamer:
         通过 failed 和 reason 区分具体情况。
         """
 
+        return self._tick(now_ns, target, yaw)
+
+    def tick_unload(self, sender, thrust, *, now_ns):
+        """Keep the same clock, send gap, TX count and failure latch across handoff."""
+        return self._tick(now_ns, None, None, unload=(sender, thrust))
+
+    def _tick(self, now_ns, target, yaw, *, unload=None):
         if not self.running or self.failed:
             return False
 
@@ -135,14 +142,10 @@ class SetpointStreamer:
 
         self.last_tick_ns = now_ns
 
-        if not target.is_finite():
-            return self._fail("INVALID_TARGET")
-
-        if yaw is not None:
-            if not (
-                math.isfinite(yaw)
-                and -math.pi <= yaw <= math.pi
-            ):
+        if unload is None:
+            if target is None or not target.is_finite():
+                return self._fail("INVALID_TARGET")
+            if yaw is not None and not (math.isfinite(yaw) and -math.pi <= yaw <= math.pi):
                 return self._fail("INVALID_YAW_TARGET")
 
         reference_ns = (
@@ -163,18 +166,13 @@ class SetpointStreamer:
         # 每次 tick 最多发送一条消息
         try:
 
-            if yaw is None:
-
-                success = self.sender(
-                    *target.as_tuple()
-                )
-
+            if unload is not None:
+                sender, thrust = unload
+                success = sender(thrust)
+            elif yaw is None:
+                success = self.sender(*target.as_tuple())
             else:
-
-                success = self.sender(
-                    *target.as_tuple(),
-                    yaw=yaw,
-                )
+                success = self.sender(*target.as_tuple(), yaw=yaw)
 
         except (OSError, RuntimeError, ValueError):
 

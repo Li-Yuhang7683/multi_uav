@@ -15,6 +15,7 @@ import time
 from communication.fleet_manager import FleetManager
 from controller.flight_feedback import read_flight_feedback
 from controller.hover_readiness import HoverReadiness
+from controller.relative_visual_yaw import visual_timing_ns
 from controller.visual_yaw_hover import HoverSample, VisualYawHoverSession
 from safety.safety_monitor import SafetyConfig, SafetyMonitor
 from safety.target_guard import TargetGuard
@@ -62,7 +63,7 @@ def parse_args(argv=None, *, absolute_target=False):
     return p.parse_args(argv)
 
 
-def parameters(args):
+def parameters(args, *, verified_web_sign=None, web_flight=False):
     values=dict(sign=args.vision_sign,gain_per_s=args.gain_per_s,
                 filter_tau_s=args.filter_tau_s,deadband_deg=args.deadband_deg,
                 max_rate_deg_s=args.max_yaw_rate_deg_s,max_offset_deg=args.max_offset_deg)
@@ -73,22 +74,23 @@ def parameters(args):
                 and args.duration_s is not None and args.log is not None
                 and all(v is not None for v in values.values())):
             raise RuntimeError("First flight requires explicit direction, gains, limits, duration, new log path and confirmations")
-        if values["sign"]!=-1:
+        if values["sign"] != -1 and not (verified_web_sign == 1 and values["sign"] == 1):
             raise ValueError("This candidate is limited to the measured body_4 direction -1")
     params=VisualYawParameters(**{k:CANDIDATE_PARAMS[k] if v is None else v for k,v in values.items()},
-                               max_age_ms=FEEDBACK_AGE_MS)
+                               max_age_ms=getattr(args, "vision_age_ms", FEEDBACK_AGE_MS))
+    if not web_flight and (params.max_offset_deg >= 180 or params.deadband_deg >= 180):
+        raise ValueError("Invalid visual yaw parameter")
     if args.flight_test:
-        if (params.gain_per_s>1 or params.filter_tau_s<.25 or params.deadband_deg<.5
-                or params.max_rate_deg_s>5 or params.max_offset_deg>15
-                or not math.isfinite(args.duration_s) or not 0<args.duration_s<=30):
+        if (params.filter_tau_s < .25 or params.deadband_deg < .5
+                or not web_flight and (params.gain_per_s > 1 or params.max_rate_deg_s > 5
+                                       or params.max_offset_deg > 15)):
             raise ValueError("First-flight parameters exceed the existing shadow calculation envelope")
+        # Only the WebUI uses the saved relative mission's independent visual timers.
+        if web_flight:
+            visual_timing_ns(args.wait_s, args.duration_s)
+        elif not math.isfinite(args.duration_s) or not 0 < args.duration_s <= 30:
+            raise ValueError("First-flight duration must be in (0, 30] seconds")
     return params
-
-
-def observation_valid(obs,tag_id):
-    return (obs.connected and obs.sample is not None and obs.sample.tag_id==tag_id
-            and obs.receipt_ns is not None and 0<=obs.now_ns-obs.receipt_ns<=FEEDBACK_AGE_MS*1e6
-            and -180<obs.sample.yaw_error_deg<180)
 
 
 def ground_recovery(poll,client,params,tag_id):
@@ -115,7 +117,8 @@ def ground_recovery(poll,client,params,tag_id):
         if continuity is not None and continuity!=obs.continuity:
             preview.pause("SOURCE_DISCONTINUITY")
         continuity=obs.continuity
-        if observation_valid(obs,tag_id):
+        issue=obs.yaw_rejection(sample.now_ns,params.max_age_ms,tag_id)
+        if not issue:
             result=preview.update(valid=True,error_deg=obs.sample.yaw_error_deg,
                                   receipt_ns=obs.receipt_ns,now_ns=sample.now_ns)
             if not seen_valid:
@@ -130,14 +133,15 @@ def ground_recovery(poll,client,params,tag_id):
                 print("[PASS] Ground recovery; position targets sent: 0")
                 return
         else:
-            preview.pause(obs.reason or "NO_OR_WRONG_TAG")
+            preview.pause(issue)
             if seen_valid and not seen_invalid and obs.reason=="INVALID_TARGET":
                 seen_invalid=True
                 frozen=preview.offset_deg
                 print("[PASS] Board invalid target; correction frozen; show Tag again")
         if sample.now_ns>=next_report:
             print("WORLD yaw:",round(yaw.world_yaw_deg,3),"PX4 yaw:",round(yaw.local_yaw_deg,3),
-                  "vision:",obs.reason or "VALID","error:",None if obs.sample is None else obs.sample.yaw_error_deg,
+                  "timing:",obs.timing_mode,"rx_ms:",obs.rx_age_at_ms(sample.now_ns),
+                  "vision:",issue or "VALID","error:",None if issue else obs.sample.yaw_error_deg,
                   "offset:",round(preview.offset_deg,3),flush=True)
             next_report=sample.now_ns+1_000_000_000
     raise RuntimeError("Ground recovery incomplete: need observed valid -> INVALID_TARGET -> valid Tag")
@@ -154,12 +158,13 @@ def fly(poll,client,params,args,guard,transform,verified):
             raise RuntimeError("Position mode and fresh flight feedback required")
         position_check=guard.check_target(state.world.position,frame=state.world.frame)
         stable=hover.update(state,fb,check,position_check,now_ns=sample.now_ns)
-        if not observation_valid(obs,args.tag_id):
+        issue=obs.yaw_rejection(sample.now_ns,params.max_age_ms,args.tag_id)
+        if issue:
             hover.reject("VISION_NOT_READY")
             stable=False
         if sample.now_ns>=next_report:
             print("Position:",sample.position.as_tuple(),"Hover stable:",round(hover.stable_time_s,2),
-                  "Vision:",obs.reason or "VALID","Ready:",check.ready,flush=True)
+                  "Vision:",issue or "VALID","Ready:",check.ready,flush=True)
             next_report=sample.now_ns+1_000_000_000
         if stable:
             break
@@ -178,7 +183,8 @@ def fly(poll,client,params,args,guard,transform,verified):
     with args.log.open("x",newline="",encoding="utf-8") as stream:
         cols=["elapsed_s","phase","reason","actual_x","actual_y","actual_z",
               "hold_x","hold_y","hold_z","actual_world_yaw_deg","actual_px4_yaw_deg",
-              "command_world_yaw_deg","vision_error_deg","vision_age_ms","offset_deg","tx_count"]
+              "command_world_yaw_deg","vision_error_deg","vision_age_ms","offset_deg","tx_count",
+              "vision_timing_mode","vision_rx_age_ms","vision_backlog_ms"]
         writer=csv.writer(stream)
         writer.writerow(cols)
         session.start(sample,obs,authorized=authorization.authorized)
@@ -201,9 +207,10 @@ def fly(poll,client,params,args,guard,transform,verified):
                     writer.writerow([(sample.now_ns-origin)/1e9,session.phase,session.reason,
                                      *sample.position.as_tuple(),*session.anchor.as_tuple(),
                                      yaw.world_yaw_deg,yaw.local_yaw_deg,math.degrees(session.yaw_world_rad),
-                                     None if obs.sample is None else obs.sample.yaw_error_deg,obs.age_ms,
+                                     None if obs.sample is None else obs.sample.yaw_error_deg,obs.age_at_ms(sample.now_ns),
                                      None if session.preview is None else session.preview.offset_deg,
-                                     session.streamer.sent_count])
+                                     session.streamer.sent_count,obs.timing_mode,
+                                     obs.rx_age_at_ms(sample.now_ns),obs.backlog_ms])
                 if sample.now_ns>=next_report:
                     print("Yaw actual:",round(yaw.world_yaw_deg,2),
                           "Yaw target:",round(math.degrees(session.yaw_world_rad),2),
@@ -256,7 +263,7 @@ def main(argv=None):
                 world.update_many(fleet.poll(timeout=.005))
                 state=world.get_state(NAME)
                 obs=vision.observation()
-                now=obs.now_ns
+                now=time.monotonic_ns()
                 fb=read_flight_feedback(state,now)
                 if not world.is_active(NAME) or state.reset.odometry_reset_counter!=reset:
                     raise RuntimeError("World transform or reset baseline lost")

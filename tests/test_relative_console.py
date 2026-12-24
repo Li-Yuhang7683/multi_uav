@@ -16,7 +16,7 @@ def fake_navigator():
     return SimpleNamespace(
         fsm=SimpleNamespace(phase=SimpleNamespace(value="PRESTREAM")),
         sequence=SimpleNamespace(active_stage=None, next_stage="ALIGN_YAW"),
-        within=False,
+        within=False, hover_ready=True,
         target=vector(1, 2, 3),
         reference=vector(1, 2, 2.9),
         streamer=SimpleNamespace(
@@ -86,6 +86,13 @@ class RelativeConsoleTests(unittest.TestCase):
         nav.fsm.phase.value = "WAIT_OFFBOARD"
         console.report(nav, follower, now_ns=100_000_000)
         self.assertIn("Manually switch follower to Offboard", output.getvalue())
+        nav.hover_ready = False
+        console.report(nav, follower, now_ns=110_000_000)
+        self.assertIn("Stay in Position", output.getvalue().splitlines()[-1])
+        self.assertEqual(nav.fsm.phase.value, "WAIT_OFFBOARD")
+        nav.hover_ready = True
+        console.report(nav, follower, now_ns=120_000_000)
+        self.assertEqual(output.getvalue().count("Manually switch follower to Offboard"), 2)
         nav.fsm.phase.value = "HOLD"
         nav.entry = object()
         console.report(nav, follower, now_ns=1_000_000_000)

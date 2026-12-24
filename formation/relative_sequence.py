@@ -1,9 +1,9 @@
-"""Offline rehearsal of the operator-supervised sequence.
+"""Pure sequence transitions for operator-supervised and automatic progression.
 
 No telemetry, setpoints, mode commands, authorization or runtime control.
 Events are rehearsal annotations, not proof of aircraft state.
 """
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
 
 
@@ -80,20 +80,16 @@ _MIXED_PREFIX = ("ALIGN_YAW", "ASCEND", "TRANSIT", "DESCEND")
 
 
 @dataclass(frozen=True)
-class MixedSequenceReview:
-    """Pure manual sequence review for mixed-reference stages.
-
-    One initial prefix and zero or more subsequent relative waypoints.
-    Events are synthetic annotations, not measurements or flight authorization.
-    Arrival does not select the next reference. No acquisition, motion,
-    safety supervision, command ownership or actual handover is implemented.
-    """
+class WaypointSequence:
+    """Arrival and selection are distinct events, even in automatic rehearsal."""
+    prefix = ()
     waypoint_count: int
     active_index: int = -1
     status: MixedReviewStatus = MixedReviewStatus.WAITING_START
 
     def __post_init__(self):
-        if type(self.waypoint_count) is not int or self.waypoint_count < 0:
+        if (type(self.waypoint_count) is not int or self.waypoint_count < 0
+                or self.stage_count == 0):
             raise ValueError("Invalid subsequent waypoint count")
         if (type(self.active_index) is not int
                 or not -1 <= self.active_index < self.stage_count
@@ -114,14 +110,22 @@ class MixedSequenceReview:
 
     @property
     def stage_count(self):
-        return len(_MIXED_PREFIX) + self.waypoint_count
+        return len(self.prefix) + self.waypoint_count
+
+    @property
+    def at_last(self):
+        return self.active_index == self.stage_count - 1
 
     def _label(self, index):
         if not 0 <= index < self.stage_count:
             return None
-        if index < len(_MIXED_PREFIX):
-            return _MIXED_PREFIX[index]
-        return f"P{index - len(_MIXED_PREFIX) + 1}"
+        if index < len(self.prefix):
+            return self.prefix[index]
+        return f"P{index - len(self.prefix) + 1}"
+
+    @property
+    def labels(self):
+        return tuple(self._label(i) for i in range(self.stage_count))
 
     @property
     def active_stage(self):
@@ -145,7 +149,7 @@ class MixedSequenceReview:
                                MixedReviewStatus.HOLDING,
                                MixedReviewStatus.FINAL_HOLD):
             return None
-        if self.active_index < 3:
+        if self.active_stage in ("ALIGN_YAW", "ASCEND", "TRANSIT"):
             return self.active_stage
         return "RELATIVE_XYZ"
 
@@ -153,27 +157,43 @@ class MixedSequenceReview:
         if (not isinstance(expected_stage, str)
                 or self.next_stage is None or expected_stage != self.next_stage):
             raise ValueError("Unexpected mixed stage confirmation")
-        return MixedSequenceReview(self.waypoint_count, self.active_index + 1,
-                                   MixedReviewStatus.REVIEWING)
+        return replace(self, active_index=self.active_index+1, status=MixedReviewStatus.REVIEWING)
 
-    def record_mock_arrival(self, expected_stage):
+    def record_arrival(self, expected_stage):
         if (self.status is not MixedReviewStatus.REVIEWING
                 or not isinstance(expected_stage, str)
                 or expected_stage != self.active_stage):
-            raise ValueError("Unexpected synthetic arrival")
-        status = (MixedReviewStatus.FINAL_HOLD
-                  if self.active_index == self.stage_count - 1
-                  else MixedReviewStatus.HOLDING)
-        return MixedSequenceReview(self.waypoint_count, self.active_index, status)
+            raise ValueError("Unexpected stage arrival")
+        status = MixedReviewStatus.FINAL_HOLD if self.at_last else MixedReviewStatus.HOLDING
+        return replace(self, status=status)
+
+    def with_waypoint_count(self, count):
+        """Edit only the future. A newly exposed final point must qualify again."""
+        if self.terminal or type(count) is not int:
+            raise ValueError("Invalid waypoint edit")
+        status = self.status
+        if status is MixedReviewStatus.FINAL_HOLD and count > self.waypoint_count:
+            status = MixedReviewStatus.HOLDING
+        elif status is MixedReviewStatus.HOLDING and self.active_index == len(self.prefix)+count-1:
+            status = MixedReviewStatus.REVIEWING
+        return replace(self, waypoint_count=count, status=status)
 
     def stop(self):
         if self.terminal:
             return self
-        return MixedSequenceReview(self.waypoint_count, self.active_index,
-                                   MixedReviewStatus.STOPPED)
+        return replace(self, status=MixedReviewStatus.STOPPED)
 
     def fault(self):
         if self.terminal:
             return self
-        return MixedSequenceReview(self.waypoint_count, self.active_index,
-                                   MixedReviewStatus.FAULT)
+        return replace(self, status=MixedReviewStatus.FAULT)
+
+
+@dataclass(frozen=True)
+class MixedSequenceReview(WaypointSequence):
+    """The reviewed four stages followed by zero or more relative waypoints."""
+    prefix = _MIXED_PREFIX
+
+    def record_mock_arrival(self, expected_stage):
+        """Compatibility entry for discrete, explicitly synthetic reviews."""
+        return self.record_arrival(expected_stage)

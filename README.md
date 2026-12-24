@@ -2,6 +2,8 @@
 
 基于 Python、PyMAVLink 和 UDP 的多无人机导航与协同编队控制系统。
 
+在 WSL 的项目根目录运行 `./start_webui.sh`，然后在 Windows 浏览器打开 [实机工作台](http://localhost:8080/)。详细步骤见 [WebUI 启动流程](WebUI启动流程.md)。
+
 ## 1. 项目目标
 
 - 无人机单机自主导航

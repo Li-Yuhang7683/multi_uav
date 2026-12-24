@@ -2,9 +2,9 @@
 import math
 from controller.offboard_state_machine import OffboardPhase
 from controller.visual_yaw_hover import HOLD_TRACKING_LIMIT_M, TAKEOVER_TIMEOUT_S
+from controller.visual_yaw_limit import MonitoredVisualYaw
 from state.vehicle_state import Vector3
 from state.yaw_state import world_to_local_yaw, yaw_error
-from vision.yaw_alignment_preview import VisualYawPreview
 
 VISION_WAIT_NS = 10_000_000_000
 
@@ -40,7 +40,7 @@ class VisualYawAtTarget:
         self.hold_ns = None
         self.continuity = None
         self.reason = ""
-        self.preview = VisualYawPreview(math.degrees(self.yaw_world_rad), params)
+        self.preview = MonitoredVisualYaw(math.degrees(self.yaw_world_rad), params)
         self.ended = False
 
     @property
@@ -80,11 +80,8 @@ class VisualYawAtTarget:
             return self.stop("STATE_NOT_READY")
         if math.dist(sample.position.as_tuple(), self.anchor.as_tuple()) > HOLD_TRACKING_LIMIT_M:
             self._hold(now, "POSITION_TRACKING_DEVIATION_TAKEOVER")
-        fresh = (obs.connected and obs.sample is not None
-                 and obs.sample.tag_id == self.tag_id and obs.receipt_ns is not None
-                 and obs.receipt_ns >= self.arrival_ns
-                 and 0 <= now - obs.receipt_ns <= self.params.max_age_ms * 1e6
-                 and -180 < obs.sample.yaw_error_deg < 180)
+        fresh = not obs.yaw_rejection(now, self.params.max_age_ms, self.tag_id,
+                                      not_before_ns=self.arrival_ns)
         if self.hold_ns is None:
             if self.active_ns is None:
                 if now - self.arrival_ns >= VISION_WAIT_NS:
@@ -103,9 +100,8 @@ class VisualYawAtTarget:
         if self.active_ns is not None and self.hold_ns is None and now >= self.streamer.next_send_ns:
             result = self.preview.update(valid=True, error_deg=obs.sample.yaw_error_deg,
                                          receipt_ns=obs.receipt_ns, now_ns=now)
-            if result["reason"] not in ("PRIMED_NO_INTEGRATION", "UPDATING",
-                                        "DEADBAND", "OFFSET_LIMIT", "DUPLICATE_SAMPLE"):
-                self._hold(now, "VISION_CALCULATION_INVALID_TAKEOVER")
+            if self.preview.takeover_reason:
+                self._hold(now, self.preview.takeover_reason)
             else:
                 candidate = math.radians(result["relative_target_yaw_deg"])
 

@@ -92,7 +92,7 @@ class WaypointEditTests(unittest.TestCase):
                 pos,yaw=records[-1]
                 follower=replace(follower,position_m=pos,yaw_rad=yaw)
             nav.update(leader,follower,feedback(offboard),now_ns=now,
-                       follower_sample_ns=now,**kwargs)
+                       follower_sample_ns=now,hover_ready=True,**kwargs)
         for _ in range(33):
             tick(offboard=False)
         self.assertIs(nav.fsm.phase,OffboardPhase.WAIT_OFFBOARD)

@@ -16,6 +16,18 @@ PX4_MAIN_MODES = {
     7: "STABILIZED",
 }
 
+# PX4 HEARTBEAT.custom_mode (main, sub). AUTO alone also covers RTL,
+# mission, landing and other autonomous modes.
+PX4_AUTO_TAKEOFF = (4, 2)
+
+
+def is_auto_takeoff(feedback):
+    return (feedback.main_mode, getattr(feedback, "sub_mode", None)) == PX4_AUTO_TAKEOFF
+
+
+def hover_mode_allowed(feedback, *, allow_takeoff=False):
+    return feedback.main_mode == 3 or (allow_takeoff is True and is_auto_takeoff(feedback))
+
 
 @dataclass(frozen=True)
 class FlightFeedback:
@@ -35,19 +47,22 @@ class FlightFeedback:
 def read_flight_feedback(
     state: VehicleState,
     now_ns: int,
+    *,
+    heartbeat_timeout_ms: float = 3000.,
+    landed_timeout_ms: float = 3000.,
 ) -> FlightFeedback:
 
     flight = state.flight
 
     heartbeat_fresh = (
         flight.heartbeat_timestamp.is_fresh(
-            3000.0, now_ns
+            heartbeat_timeout_ms, now_ns
         )
     )
 
     landed_fresh = (
         flight.landed_timestamp.is_fresh(
-            3000.0, now_ns
+            landed_timeout_ms, now_ns
         )
     )
 
@@ -82,6 +97,8 @@ def read_flight_feedback(
                 main_mode,
                 f"MODE_{main_mode}",
             )
+            if (main_mode, sub_mode) == PX4_AUTO_TAKEOFF:
+                mode_name = "AUTO_TAKEOFF"
 
             offboard = main_mode == 6
 

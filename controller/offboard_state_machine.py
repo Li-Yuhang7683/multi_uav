@@ -50,6 +50,10 @@ class OffboardInputs:
 
     stop_requested: bool = False
 
+    # Only the captured follower holding an already transmitted terminal
+    # thrust may remain in HOLD when PX4 reports ON_GROUND while armed.
+    terminal_thrust_hold: bool = False
+
 
 class OffboardStateMachine:
 
@@ -153,6 +157,15 @@ class OffboardStateMachine:
         ):
             return self.phase
 
+        # A fresh ground report can occur under mechanical support. This
+        # exception cannot authorize entry, navigation or a mode change.
+        supported_hold = (
+            inputs.terminal_thrust_hold is True
+            and self.phase == OffboardPhase.HOLD
+            and inputs.airborne is False
+            and inputs.offboard is True
+            and not inputs.navigate_requested
+        )
         # 所有运行阶段共用的异常检查
         failures = (
             (inputs.stop_requested, "OPERATOR_STOP"),
@@ -160,7 +173,7 @@ class OffboardStateMachine:
             (not inputs.data_ready, "STATE_NOT_READY"),
             (not inputs.tx_ok, "TX_FAILED"),
             (not inputs.armed, "VEHICLE_DISARMED"),
-            (not inputs.airborne, "NOT_AIRBORNE"),
+            (not inputs.airborne and not supported_hold, "NOT_AIRBORNE"),
         )
 
         for failed, reason in failures:

@@ -27,6 +27,8 @@ class SafetyConfig:
 
     reset_timeout_ms: float = 3000.0
 
+    landed_timeout_ms: float = 3000.0
+
 
 @dataclass(frozen=True)
 class SafetyResult:

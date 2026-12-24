@@ -8,7 +8,7 @@ import sys
 import termios
 import tty
 
-from scripts.relative_console import OperatorCommand, RelativeStatus
+from scripts.relative_console import OperatorCommand, RelativeStatus, display_phase
 
 REFRESH_NS = 200_000_000
 MAX_INPUT_BYTES = 128
@@ -68,16 +68,20 @@ def panel_lines(status, *, leader_id, follower_id, follower_xyz,
                 ready, armed):
     if status.phase == "PRESTREAM":
         action = "Prestream: keep follower in Position"
+    elif status.phase == "HOVER_RECHECK":
+        action = "Stay in Position. Waiting for stable hover"
     elif status.phase == "WAIT_OFFBOARD":
         action = "RC: manually switch follower to Offboard"
     elif status.phase == "ABORTED":
         action = "Session ended; use RC / native failsafe"
     elif status.vision_phase == "TAKEOVER_HOLD":
         action = "RC: switch follower to Position now"
+    elif status.final_progress:
+        action = status.final_progress
     elif status.vision_phase == "WAIT_VISUAL_TARGET":
         action = "Final arrival: waiting for fresh Tag"
     elif status.vision_phase == "VISUAL_YAW":
-        action = "Visual Yaw active; relative XYZ tracking only"
+        action = status.yaw_limit_progress or "Visual Yaw active; relative XYZ tracking only"
     elif ready and armed:
         action = f"CONFIRM {ready}: press Enter (Esc cancels)"
     elif ready:
@@ -111,6 +115,10 @@ def panel_lines(status, *, leader_id, follower_id, follower_xyz,
         offset = "--" if status.vision_offset_deg is None else f"{status.vision_offset_deg:+.2f}"
         lines[4:4] = [f"Vision: {status.vision_phase} {status.vision_reason}",
                       f"Vision error: {error} deg | Relative yaw offset: {offset} deg"]
+    if status.takeover_remaining_s is not None:
+        lines[0] = "RELATIVE NAV | RC TAKEOVER | Q: STOP TX"
+        lines[4:4] = [f"WORLD_FLU hold: {_xyz(status.destination)} m",
+                      f"Yaw: {status.hold_yaw_deg:+.2f} deg | Hold left: {status.takeover_remaining_s:.2f} s"]
     return lines
 
 
@@ -142,6 +150,7 @@ class TerminalConsole:
         self.pending = b""
         self.pending_stage = None
         self.shown_stage = None
+        self.last_phase = None
         self.next_report_ns = 0
 
     def validate_terminal(self):
@@ -200,9 +209,12 @@ class TerminalConsole:
         ready = ready_stage(navigator)
         self._flush()
         self.keys.update_ready(ready if ready == self.shown_stage else None)
-        if self.pending or now_ns < self.next_report_ns:
+        # Withdraw a stale switch prompt on the first writable poll.
+        if self.pending or (now_ns < self.next_report_ns
+                            and display_phase(navigator) == self.last_phase):
             return
         status = RelativeStatus.capture(navigator, follower)
+        self.last_phase = status.phase
         size = os.get_terminal_size(self.fd)
         lines = panel_lines(
             status, leader_id=self.leader_id, follower_id=self.follower_id,
